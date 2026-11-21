@@ -147,3 +147,28 @@ Chi tiết ở [gann.md](gann.md). Chỉ chạy cho cặp đã bật ở `/admin
 | `backtest_time_windows` | Kiểm chứng cửa sổ thời gian trên lịch sử, walk-forward |
 | `recompute_pivots` | Tính lại pivot từ đầu và ghi lại cache |
 | `get_sq9_levels` | Vùng giá Square of 9 quanh giá hiện tại, kèm lịch sử phản ứng |
+
+## Gói phân tích và đo đạc
+
+<!-- TM - #BAMCP-PERF - Giảm token và thời gian cho quy trình phân tích hằng ngày -->
+
+Một lần gọi thay cho cả chuỗi tool của bước "Lấy dữ liệu". Ngưỡng (số nến, độ dài note, top N) nằm ở mục `perf` trong `config.yaml`.
+
+| Tool | Việc |
+|---|---|
+| `get_analysis_pack` | Mọi thứ bước 1 cần cho **một** cặp, ở dạng gọn: `meta` (độ mới từng khung, `dashboard_url`), `rules`, `today`, `positions` (vị thế mở của đúng cặp), `plan` (bias, setup active, kịch bản active), `tr`, `candles` (`15m` từ lần update TR, `1h` 96 nến, `4h` 60 nến, cột `vr`), `context` (W/D/H4 + `swing_state`), `htf_levels`, `gann`, `orderflow`. Phần nào lỗi thì phần đó là `{"error"}`, cả gói vẫn trả. `sections` để chỉ lấy vài phần khi phân tích lại giữa ngày |
+| `get_tool_metrics` | Số đo mọi lời gọi tool MCP (`response_chars`, `elapsed_ms`, lỗi), gộp theo tool và theo phiên (các lời gọi cách nhau dưới 10 phút) |
+
+Quy trình buổi sáng: `refresh_data(symbol)` → `get_analysis_pack(symbol)`. Cần note đầy đủ của một event cũ thì `get_chart_data(include="tr", notes="full")`; cần thêm nến thì `get_chart_data(include="candles", vol="ratio", from_time=...)`.
+
+### Tham số mới của các tool cũ
+
+Không truyền thì kết quả giữ nguyên như trước. Riêng định dạng: mọi response MCP giờ là JSON không thụt lề và số thực đã làm tròn (tỉ lệ 2 chữ số, volume 3, `vol_avg` 1, giá giữ nguyên).
+
+- `get_chart_data`: `include` (chọn `candles`, `plan`, `tr`, `markers`, `htf_levels`, `positions`, `prob_history`, `freshness`), `vol` (`array` | `ratio` thêm cột `vr` = vol / SMA20 | `none`), `notes` (`full` | `short` | `none`), `from_time` (lấy nến từ một mốc, hoặc `tr_update`).
+- `get_setups(notes)`: rút gọn note như trên.
+- `get_rules(compact)`, `get_today_status(compact)`: bản gọn, bỏ lịch sử, phạm vi và rule lặp lại.
+- `get_orderflow_status(symbol, include_jobs)`, `get_liquidity_walls(inactive_limit)`, `get_sq9_levels(verbose)`, `get_time_windows(verbose)`.
+- `update_tr`, `save_setups`, `save_scenarios`: note dài quá `perf.note_limits` thì có `warnings` (mặc định vẫn lưu đủ).
+
+So sánh trước/sau trên server thật: `python scripts/perf_compare.py` (trong container: `docker compose exec bamcp python scripts/perf_compare.py`).

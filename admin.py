@@ -176,6 +176,7 @@ __SETUP_BANNER__
 
     __RULES_HISTORY__
   </section>
+  __TOOL_METRICS__
 </div>
 </div>
 
@@ -373,6 +374,27 @@ def _history_block(history: list[dict[str, Any]]) -> str:
             + "".join(items) + "</ul></div>")
 
 
+def _metrics_block(summary: dict[str, Any] | None, top: int = 8) -> str:
+    """TM - #BAMCP-PERF - R8: bang nho so do tool MCP 24h (chi doc). None = khong hien."""
+    if summary is None:
+        return ""
+    total = summary.get("total") or {}
+    if not total.get("calls"):
+        body = '<div class="hint">Chưa có lời gọi tool MCP nào trong 24 giờ qua.</div>'
+    else:
+        rows = "".join(
+            f'<tr><td><code>{html.escape(str(t["tool"]))}</code></td><td>{t["calls"]}</td>'
+            f'<td>{t["response_chars"]:,}</td><td>{t["avg_ms"]}</td><td>{t["p95_ms"]}</td>'
+            f'<td>{t["errors"] or ""}</td></tr>'
+            for t in (summary.get("by_tool") or [])[:top])
+        body = (f'<div class="hint">{total["calls"]} lời gọi · {total["response_chars"]:,} ký tự trả về · '
+                f'p95 {total["p95_ms"]} ms · {summary.get("sessions_total", 0)} phiên · '
+                f'{total["errors"]} lỗi. Chi tiết: tool <code>get_tool_metrics</code>.</div>'
+                '<table class="small"><tr><th>Tool</th><th>Lần</th><th>Ký tự</th><th>TB ms</th>'
+                f'<th>p95 ms</th><th>Lỗi</th></tr>{rows}</table>')
+    return f'<section class="card"><h2>Đo đạc tool MCP <span class="pill">24h</span></h2>{body}</section>'
+
+
 def _num(value: Any) -> str:
     """So nguyen hien khong co .0 - doc de chiu hon trong o nhap."""
     try:
@@ -424,7 +446,8 @@ def render(state: dict[str, Any], *, settings_path: str, save_path: str,
            global_rule_keys: tuple[str, ...],
            symbol_rule_keys: tuple[str, ...],
            initial_timeframes: list[str] | tuple[str, ...] = (),
-           nav: list[admin_ui.NavItem] | None = None) -> str:
+           nav: list[admin_ui.NavItem] | None = None,
+           metrics: dict[str, Any] | None = None) -> str:
     """Dung HTML tu trang thai da duoc che giau. Khong nhan secret that.
 
     `rules` la rule chung + mac dinh; `symbol_rules` la gia tri da giai cho tung
@@ -489,6 +512,8 @@ def render(state: dict[str, Any], *, settings_path: str, save_path: str,
         "__SYMBOL_PATH__": html.escape(symbol_path),
         "__SYMBOL_ROWS__": _symbol_rows(symbols, symbol_ready),
         "__RULES_HISTORY__": _history_block(rules_history),
+        # TM - #BAMCP-PERF - R8
+        "__TOOL_METRICS__": _metrics_block(metrics),
         "__SCHEDULES_LINK__": (f'<a href="{html.escape(schedules_path)}">Kéo nến</a>'
                                if schedules_path else "Kéo nến"),
         "__INITIAL_TFS__": html.escape(", ".join(initial_timeframes) or "chính"),

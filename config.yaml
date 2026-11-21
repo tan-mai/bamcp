@@ -424,6 +424,44 @@ orderflow:
       wall_k: 5
       absorption_min_qty: 100
 
+# TM - #BAMCP-PERF - Giam token va thoi gian cho quy trinh phan tich hang ngay.
+# Chi anh huong lop tool MCP; API HTTP cua dashboard khong doi. Sua xong thi restart.
+perf:
+  compact_json: true             # R1: response MCP la JSON khong thut le
+  round_floats: true             # R1: ti le (*_ratio, *_pct, imbalance, score, dist_*, vr) 2 chu so,
+                                 #     volume/qty 3, vol_avg 1, gia giu nguyen; so nho giu >= 2 chu so co nghia
+  note_short_chars: 160          # R3: notes="short" cat moi note con chung nay ky tu + "…"
+  note_full_hours: 24            # R3: doi tuong cap nhat trong chung nay gio thi van tra note day du
+  tr_update_overlap_bars: 8      # R4: from_time="tr_update" = tr.updated_at tru chung nay nen
+  note_limits:                   # R7: do dai toi da khi ghi (update_tr, save_setups, save_scenarios)
+    event: 400
+    phase: 300
+    tr: 1200
+    evidence: 300
+    setup: 500
+    scenario_condition: 400
+  note_limit_mode: warn          # R7: warn (luu du + canh bao) | truncate (cat roi luu + canh bao) | off
+  metrics:                       # R8: bang tool_metrics trong SQLite, doc bang get_tool_metrics
+    enabled: true
+    retention_days: 30
+    session_gap_minutes: 10      # cac loi goi cach nhau < chung nay phut la mot phien
+  pack:                          # R6: get_analysis_pack
+    m15_bars: 96                 # so nen M15 khi khong co TR / m15_from bo trong
+    h1_bars: 96
+    h4_bars: 60
+    context_timeframes: ["1w", "1d", "4h"]
+    context_swings: 3            # so swing high / low gan nhat moi khung
+    time_windows_top: 3
+    time_window_hits: 2          # cung la so hit giu lai khi get_time_windows(verbose=false)
+    pivot_timeframes: ["1w", "1d"]
+    pivots_per_tf: 5
+    cvd_points: 96               # chi tra chung nay diem CVD cuoi (phan ky xet tren ca chuoi)
+    cvd_res_sec: 900
+    absorption_hours: 24
+    absorption_top: 10
+    walls_inactive_limit: 5
+    summary_lookback_min: 240
+
 # Gia tri KHOI TAO. Lan dau update_rules duoc goi, ban sao ghi sang data/rules.json
 # va tu do file do la nguon su that. Sua o day chi anh huong khi rules.json chua co,
 # hoac khi ban them mot rule moi chua ton tai trong file.

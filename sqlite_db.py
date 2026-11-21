@@ -387,6 +387,21 @@ CREATE TABLE IF NOT EXISTS notify_log (
 CREATE INDEX IF NOT EXISTS ix_notify_log_at ON notify_log(created_at);
 CREATE INDEX IF NOT EXISTS ix_notify_log_symbol ON notify_log(symbol, created_at);
 """,
+    # TM - #BAMCP-PERF - R8 do dac: moi loi goi tool MCP mot dong
+    """
+CREATE TABLE IF NOT EXISTS tool_metrics (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts             INTEGER NOT NULL,
+  tool           TEXT    NOT NULL,
+  symbol         TEXT    NOT NULL DEFAULT '',
+  args_hash      TEXT,
+  response_chars INTEGER NOT NULL DEFAULT 0,
+  elapsed_ms     REAL    NOT NULL,
+  error          TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_tool_metrics_ts ON tool_metrics(ts);
+CREATE INDEX IF NOT EXISTS ix_tool_metrics_symbol ON tool_metrics(symbol, ts);
+""",
 ]
 
 _MIGRATED: set[str] = set()

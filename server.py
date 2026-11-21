@@ -33,6 +33,7 @@ import yaml
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp_types import CallToolResult, TextContent  # TM - #BAMCP-PERF - R1 JSON gon cho response MCP
 from starlette.responses import JSONResponse
 
 import admin       # module cuc bo: trang cai dat
@@ -70,6 +71,9 @@ import admin_orderflow
 import orderflow_config
 import orderflow_logic
 import orderflow_store
+# TM - #BAMCP-PERF - Giam token va thoi gian cho quy trinh phan tich hang ngay
+import perf_logic
+import perf_store
 import settings    # module cuc bo: luu credential xuong volume
 import tr_logic  # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR
 # TM - #ORB - ORB Enhancement
@@ -2153,7 +2157,113 @@ DEFAULT_INSTRUCTIONS = (
     "khong duoc uoc luong hay nho lai."
 )
 
-mcp = MCPServer(
+# ---------------------------------------------------------------- perf: JSON gon + do dac
+# TM - #BAMCP-PERF - Nguong (do dai note, so nen, top N) nam o config.yaml muc perf, khong hard-code.
+PERF_DEFAULTS: dict[str, Any] = {
+    "compact_json": True,
+    "round_floats": True,
+    "note_short_chars": 160,
+    "note_full_hours": 24,
+    "tr_update_overlap_bars": 8,
+    "note_limits": {"event": 400, "phase": 300, "tr": 1200, "evidence": 300, "setup": 500,
+                    "scenario_condition": 400},
+    "note_limit_mode": "warn",
+    "metrics": {"enabled": True, "retention_days": 30, "session_gap_minutes": 10},
+    "pack": {"m15_bars": 96, "h1_bars": 96, "h4_bars": 60, "context_timeframes": ["1w", "1d", "4h"],
+             "context_swings": 3, "time_windows_top": 3, "time_window_hits": 2, "pivot_timeframes": ["1w", "1d"],
+             "pivots_per_tf": 5, "cvd_points": 96, "cvd_res_sec": 900, "absorption_hours": 24,
+             "absorption_top": 10, "walls_inactive_limit": 5, "summary_lookback_min": 240},
+}
+
+
+def _perf_cfg(raw: Any) -> dict[str, Any]:
+    raw = raw if isinstance(raw, dict) else {}
+    out = {**PERF_DEFAULTS, **{k: v for k, v in raw.items() if k in PERF_DEFAULTS}}
+    for key in ("note_limits", "metrics", "pack"):
+        out[key] = {**PERF_DEFAULTS[key], **(raw.get(key) if isinstance(raw.get(key), dict) else {})}
+    if out["note_limit_mode"] not in perf_logic.NOTE_LIMIT_MODES:
+        print(f"CANH BAO: perf.note_limit_mode={out['note_limit_mode']!r} khong hop le - dung 'warn'",
+              file=sys.stderr)
+        out["note_limit_mode"] = "warn"
+    return out
+
+
+PERF: dict[str, Any] = _perf_cfg(CFG.get("perf"))
+PERF_METRICS_SELF = ("get_tool_metrics",)   # cong cu do khong tu tinh vao so do cua chinh no
+_PERF_METRICS: dict[str, Any] = {"store": None, "error": None}
+
+
+def _metrics_store() -> perf_store.MetricsStore:
+    if _PERF_METRICS["store"] is None:
+        _PERF_METRICS["store"] = perf_store.MetricsStore(
+            SQLITE_PATH, int(PERF["metrics"].get("retention_days") or 30))
+    return _PERF_METRICS["store"]
+
+
+def _metrics_record(name: str, arguments: Any, chars: int, elapsed_ms: float, error: str | None) -> None:
+    """R8: ghi la phan phu - loi ghi chi in ra log, khong bao gio lam hong loi goi tool."""
+    if not PERF["metrics"].get("enabled", True):
+        return
+    try:
+        symbol = arguments.get("symbol") if isinstance(arguments, dict) else ""
+        _metrics_store().record(tool=name, symbol=str(symbol or ""), arguments=arguments,
+                                response_chars=chars, elapsed_ms=elapsed_ms, error=error)
+        _PERF_METRICS["error"] = None
+    except Exception as exc:
+        if _PERF_METRICS["error"] != str(exc):
+            print(f"BAMCP tool_metrics loi ghi: {type(exc).__name__}: {exc}", file=sys.stderr)
+        _PERF_METRICS["error"] = str(exc)
+
+
+def _perf_result(result: Any) -> Any:
+    """R1: text content la JSON thi lam tron + viet gon. json.loads ra cung ket qua (sau lam tron)."""
+    compact, rounding = bool(PERF["compact_json"]), bool(PERF["round_floats"])
+    if not isinstance(result, CallToolResult) or not (compact or rounding):
+        return result
+    content = [TextContent(type="text", text=perf_logic.reformat_text(block.text, compact=compact,
+                                                                      round_floats=rounding))
+               if isinstance(block, TextContent) else block for block in result.content]
+    structured = result.structured_content
+    if rounding and structured is not None:
+        structured = perf_logic.round_payload(structured)
+    return result.model_copy(update={"content": content, "structured_content": structured})
+
+
+def _result_chars(result: Any) -> int:
+    blocks = getattr(result, "content", None) or []
+    return sum(len(b.text) for b in blocks if isinstance(b, TextContent))
+
+
+def _result_text(result: Any) -> str:
+    return " ".join(b.text for b in (getattr(result, "content", None) or []) if isinstance(b, TextContent))
+
+
+class PerfMCPServer(MCPServer):
+    """TM - #BAMCP-PERF - Moi loi goi tool MCP di qua day: R1 (JSON gon, lam tron) + R8 (ghi tool_metrics).
+
+    Ham tool goc khong doi: test va code goi truc tiep van nhan dict nhu cu, dashboard khong di qua day.
+    """
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        started = time.perf_counter()
+        error: str | None = None
+        result: Any = None
+        try:
+            result = _perf_result(await super().call_tool(name, arguments, context))
+            if getattr(result, "is_error", False):
+                error = _result_text(result) or "is_error"
+            return result
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            if name not in PERF_METRICS_SELF:
+                # Ghi trong thread: DB dang bi khoa (busy_timeout 5 giay) khong duoc chan event loop
+                await asyncio.to_thread(_metrics_record, name, arguments, _result_chars(result),
+                                        (time.perf_counter() - started) * 1000, error)
+
+
+mcp = PerfMCPServer(
     name="bamcp",
     instructions=(CFG.get("instructions") or DEFAULT_INSTRUCTIONS).strip(),
 )
@@ -2506,23 +2616,7 @@ def _gann_context(sym: str) -> dict[str, Any]:
         return {}
     out: dict[str, Any] = {}
     try:
-        state = _gann_swing_state(sym, "1d")
-        leg = state.get("current_leg") or {}
-        pivot = leg.get("from_pivot") or {}
-        out["swing_state"] = {
-            "timeframe": "1d",
-            "trend": state["trend"],
-            "current_leg": {
-                "direction": leg.get("direction"), "bars": leg.get("bars"),
-                "amplitude_pct": leg.get("amplitude_pct"),
-                "from": f"{pivot.get('type')} {pivot.get('date')} {pivot.get('price')}",
-            } if leg else None,
-            "max_correction_bars": state["max_correction_bars"],
-            "max_correction_depth": state["max_correction_depth"],
-            "time_overbalanced": state["time_overbalanced"],
-            "price_overbalanced": state["price_overbalanced"],
-            "note": state["note"],
-        }
+        out["swing_state"] = _gann_swing_brief(sym)
     except Exception as exc:
         out["swing_state"] = {"error": str(exc)}
     if ctx.get("time_windows"):
@@ -2539,6 +2633,27 @@ def _gann_context(sym: str) -> dict[str, Any]:
         except Exception as exc:
             out["time_windows_next_7d"] = {"error": str(exc)}
     return out
+
+
+def _gann_swing_brief(sym: str) -> dict[str, Any]:
+    """swing_state 1d dang gon (get_context va TM - #BAMCP-PERF get_analysis_pack dung chung)."""
+    state = _gann_swing_state(sym, "1d")
+    leg = state.get("current_leg") or {}
+    pivot = leg.get("from_pivot") or {}
+    return {
+        "timeframe": "1d",
+        "trend": state["trend"],
+        "current_leg": {
+            "direction": leg.get("direction"), "bars": leg.get("bars"),
+            "amplitude_pct": leg.get("amplitude_pct"),
+            "from": f"{pivot.get('type')} {pivot.get('date')} {pivot.get('price')}",
+        } if leg else None,
+        "max_correction_bars": state["max_correction_bars"],
+        "max_correction_depth": state["max_correction_depth"],
+        "time_overbalanced": state["time_overbalanced"],
+        "price_overbalanced": state["price_overbalanced"],
+        "note": state["note"],
+    }
 
 
 def _gann_hit_text(hit: dict[str, Any]) -> str:
@@ -2627,7 +2742,7 @@ def save_bias(
 
 
 @mcp.tool()
-def get_rules(symbol: str = "", history_limit: int = 10) -> dict[str, Any]:
+def get_rules(symbol: str = "", history_limit: int = 10, compact: bool = False) -> dict[str, Any]:
     """Doc bo quy dinh dang co hieu luc va lich su thay doi.
 
     symbol: dien ten cap de xem dung bo rule ap cho cap do (SL/TP/nguong swing/
@@ -2636,20 +2751,28 @@ def get_rules(symbol: str = "", history_limit: int = 10) -> dict[str, Any]:
 
     Khoi 'min_rr' = R:R toi thieu dang ap cho cap, kem nguon: "symbol" (cap dat
     rieng) hoac "default" (ke thua mac dinh).
+    TM - #BAMCP-PERF: compact = true chi tra symbol, rules (da giai cho cap), min_rr,
+    orb_resolved.values - du de cham lenh. Can lich su / pham vi / override cap khac thi bo compact.
     """
     sym = _resolve_symbol(symbol) if symbol else ""
     doc = _rules_doc()
     history = doc["history"]
     rules = _load_rules(sym)
+    # TM - #MIN-RR - min_rr theo cap: gia tri dang ap + no den tu dau
+    min_rr = {
+        "value": rules["min_rr"],
+        "source": "symbol" if "min_rr" in doc["symbols"].get(sym, {}) else "default",
+        "applies_to": "moi lenh khong phai ORB (lenh ORB cham bang orb.min_rr)",
+    }
+    orb_resolved = orb_rules.resolve(doc["orb"], sym or ORB_SYMBOL)
+    # TM - #BAMCP-PERF - R5: ban gon, khong kem lich su / pham vi / override cap khac
+    if compact:
+        return perf_logic.rules_compact({"symbol": sym or None, "rules": rules, "min_rr": min_rr,
+                                         "orb_resolved": orb_resolved})
     return {
         "symbol": sym or None,
         "rules": rules,
-        # TM - #MIN-RR - min_rr theo cap: gia tri dang ap + no den tu dau
-        "min_rr": {
-            "value": rules["min_rr"],
-            "source": "symbol" if "min_rr" in doc["symbols"].get(sym, {}) else "default",
-            "applies_to": "moi lenh khong phai ORB (lenh ORB cham bang orb.min_rr)",
-        },
+        "min_rr": min_rr,
         "scope": {
             "chung_moi_cap": list(GLOBAL_RULE_KEYS),
             "rieng_tung_cap": list(SYMBOL_RULE_KEYS),
@@ -2664,7 +2787,7 @@ def get_rules(symbol: str = "", history_limit: int = 10) -> dict[str, Any]:
         },
         # TM - #ORB-RULES - ORB Rule Set: bo rule ORB luu va ban da giai cho cap duoc hoi
         "orb": doc["orb"],
-        "orb_resolved": orb_rules.resolve(doc["orb"], sym or ORB_SYMBOL),
+        "orb_resolved": orb_resolved,
         # Cap chua dat rieng thi an theo bo nay
         "defaults_for_symbols": {k: doc["values"][k] for k in SYMBOL_RULE_KEYS},
         "symbol_overrides": doc["symbols"],
@@ -2718,7 +2841,7 @@ def update_rules(changes: dict[str, Any], reason: str,
 
 @mcp.tool()
 async def get_today_status(date: str = "", symbol: str = "", strategy: str = "",
-                           session_id: str = "") -> dict[str, Any]:
+                           session_id: str = "", compact: bool = False) -> dict[str, Any]:
     """Kiem tra quota lenh va PnL trong ngay truoc khi vao lenh moi.
 
     Quota lenh, margin va daily_stop_loss dung CHUNG cho moi cap - het la het,
@@ -2743,7 +2866,19 @@ async def get_today_status(date: str = "", symbol: str = "", strategy: str = "",
 
     TM - #NOTIFY-CHANNEL: khoi 'notifications' {by_symbol: {cap: {sent, filtered, deduped, digested,
     fallback, failed}}, totals} - so tin thong bao trong ngay. failed > 0 thi nhac kiem tra kenh.
+
+    TM - #BAMCP-PERF: compact = true bo rules, rules_scope, orb_status.rules, orb_status.sources,
+    exchange.orders, exchange.fills; notifications con {totals, failed: {cap: so tin loi}}. Giu
+    can_trade*, trades_*, realized_pnl, daily_stop_hit, exchange, off_plan, rules_changed_today.
+    Nguong rule lay o get_rules(symbol, compact=true).
     """
+    out = await _today_status(date, symbol, strategy, session_id)
+    # TM - #BAMCP-PERF - R5
+    return perf_logic.today_compact(out) if compact else out
+
+
+async def _today_status(date: str, symbol: str, strategy: str, session_id: str) -> dict[str, Any]:
+    """Than cua get_today_status (TM - #BAMCP-PERF - get_analysis_pack dung chung)."""
     day = date or _today()
     sym = _resolve_symbol(symbol) if symbol else ""
     # TM - #ORB - ORB Enhancement: loc sai thi bao truoc khi goi san
@@ -3385,9 +3520,15 @@ async def _open_positions(symbols: list[str] | None = None) -> dict[str, Any]:
     targets = [s.upper() for s in (symbols or _symbols())]
     gate = asyncio.Semaphore(int(ACCOUNT.get("max_concurrent_requests", 4)))
 
+    skipped: dict[str, str] = {}
+
     async def one(client, symbol):
         cache_key = f"{adapter.name}:{adapter.market_symbol(symbol)}"
         if _symbol_recently_failed(cache_key):
+            # TM - #BAMCP-PERF - Truoc day bo qua im lang: cap loi mot lan thi 30 phut sau trong nhu
+            # "khong co vi the" (chi con thay BTC). Nay noi ro cap nao chua doc duoc.
+            skipped[symbol] = (f"bo qua {adapter.market_symbol(symbol)}: san vua loi voi cap nay, "
+                               f"thu lai sau {int(_SYMBOL_MISS_TTL // 60)} phut")
             return symbol, [], None
         async with gate:
             try:
@@ -3409,7 +3550,7 @@ async def _open_positions(symbols: list[str] | None = None) -> dict[str, Any]:
             errors[symbol] = error
         positions.extend(rows)
 
-    return {
+    out = {
         "exchange": adapter.name,
         "symbols_checked": targets,
         "errors": errors,
@@ -3418,6 +3559,9 @@ async def _open_positions(symbols: list[str] | None = None) -> dict[str, Any]:
         "positions": positions,
         "flat": not positions,
     }
+    if skipped:
+        out["skipped"] = skipped
+    return out
 
 @mcp.tool()
 async def get_positions(symbol: str = "") -> dict[str, Any]:
@@ -3883,7 +4027,7 @@ def _gann_swing_state(sym: str, timeframe: str) -> dict[str, Any]:
 # TM - #GANN-TW - Gann Time Windows
 @_tool_with_reasons()
 def get_time_windows(symbol: str = "", horizon_days: int = 30, min_score: float = 0,
-                     as_of: str = "", max_windows: int = 5) -> dict[str, Any]:
+                     as_of: str = "", max_windows: int = 5, verbose: bool = True) -> dict[str, Any]:
     """Cua so thoi gian Gann: nhung ngay ma nhieu phep dem chu ky cung tro vao.
 
     Tu moi pivot da xac nhan, dem ra cac chu ky (cycle), ky niem nam
@@ -3899,10 +4043,14 @@ def get_time_windows(symbol: str = "", horizon_days: int = 30, min_score: float 
     CHU Y: day la GIA THUYET ve thoi diem, khong noi gia se di huong nao. Chua
     duoc kiem chung cho toi khi co backtest_time_windows - dung dung mot minh
     cua so nao de de xuat vao lenh.
+    TM - #BAMCP-PERF: verbose = false moi cua so chi giu from, to, peak, score, hit_count
+    + 2 hit diem cao nhat (perf.pack.time_window_hits).
     """
     _gann_require()
-    return _gann_time_windows(_gann_symbol(symbol), horizon_days, min_score, as_of,
-                              max_windows)
+    out = _gann_time_windows(_gann_symbol(symbol), horizon_days, min_score, as_of,
+                             max_windows)
+    # TM - #BAMCP-PERF - R5
+    return out if verbose else perf_logic.windows_compact(out, int(PERF["pack"]["time_window_hits"]))
 
 
 def _gann_time_windows(sym: str, horizon_days: int = 30, min_score: float = 0,
@@ -4190,7 +4338,7 @@ def _pl_source_text(src: dict[str, Any]) -> str:
 @_pl_tool()
 def get_sq9_levels(symbol: str = "", as_of: str = "", anchors: str = "auto",
                    step_deg: int = 0, max_rotations: int = 0, range_pct: float = 0,
-                   max_zones: int = 12) -> dict[str, Any]:
+                   max_zones: int = 12, verbose: bool = True) -> dict[str, Any]:
     """Vung gia Square of 9 quanh gia hien tai: da gop, cham diem, kem lich su phan ung.
 
     Moi anchor A sinh muc L = (sqrt(A) + theta/180)^2, theta buoc step_deg. Muc
@@ -4212,7 +4360,17 @@ def get_sq9_levels(symbol: str = "", as_of: str = "", anchors: str = "auto",
     CHU Y: day la GIA THUYET ve moc gia, khong noi gia se di huong nao. Chua duoc
     kiem chung cho toi khi co backtest_price_levels - khong dung mot minh de de
     xuat vao lenh.
+    TM - #BAMCP-PERF: verbose = false bo anchors_used va zones[].sources, warnings thanh
+    warnings_count. Mac dinh true = nhu cu.
     """
+    out = _sq9_levels(symbol, as_of, anchors, step_deg, max_rotations, range_pct, max_zones)
+    # TM - #BAMCP-PERF - R5
+    return out if verbose else perf_logic.sq9_compact(out)
+
+
+def _sq9_levels(symbol: str, as_of: str, anchors: str, step_deg: int, max_rotations: int,
+                range_pct: float, max_zones: int) -> dict[str, Any]:
+    """Than cua get_sq9_levels (TM - #BAMCP-PERF - get_analysis_pack dung chung)."""
     cfg = _pl_cfg()
     sq = cfg.get("sq9") or {}
     step = int(step_deg or sq.get("step_deg") or 45)
@@ -4777,8 +4935,14 @@ def save_setups(symbol: str, setups: list[dict[str, Any]], replace: bool = False
     TM - #OFF-PLAN: hai cau trong note duoc position_watcher doc (lenh ngoai ke hoach):
       "Gợi ý vốn 80% hạn mức" (ti le so voi max_margin_per_trade -> co SIZE_OVER_PLAN khi margin that vuot) va
       "Chia entry: 1/2 ..., 1/2 chờ retest LPSY 70635–70800" (lenh them trong vung retest la hop le).
+    TM - #BAMCP-PERF: note dai qua perf.note_limits.setup (mac dinh 500 ky tu) thi them warnings
+      (perf.note_limit_mode = warn: van luu du; truncate: cat roi luu).
     """
-    return _save_setups(_resolve_symbol(symbol), setups, bool(replace), "claude")
+    # TM - #BAMCP-PERF - R7
+    limiter = _note_limiter()
+    setups = limiter.items(setups, "setup", lambda i, s: f"setups[{i}] {s.get('entry_event') or ''}".strip())
+    return _with_warnings(_save_setups(_resolve_symbol(symbol), setups, bool(replace), "claude"),
+                          limiter.warnings)
 
 
 # TM - #SETUP-PARAMS - Tham so setup theo cap
@@ -4807,7 +4971,7 @@ def get_setup_params(symbol: str = "") -> dict[str, Any]:
 
 
 @_tool_with_reasons()
-def get_setups(symbol: str = "", status: str = "", date: str = "") -> dict[str, Any]:
+def get_setups(symbol: str = "", status: str = "", date: str = "", notes: str = "full") -> dict[str, Any]:
     """Danh sach setup kem trang thai hien tai va event gan nhat.
 
     status: mot hoac nhieu trang thai cach nhau dau phay, hoac 'active' (chua ket thuc).
@@ -4815,7 +4979,21 @@ def get_setups(symbol: str = "", status: str = "", date: str = "") -> dict[str, 
     TM - #TR-BRANCH: moi setup co label, branch, entry_event, ref_event. PRUNED = bi loai vi nguoc nhanh
     TR (ly do o state.pruned.reason). trs: {tr_id: {branch, branch_by, prob_accumulation,
     prob_distribution, ...}} cua cac TR ma setup lien ket.
+    TM - #BAMCP-PERF: notes = full (mac dinh) | short (note cat con perf.note_short_chars ky tu + "…",
+    tru setup tao trong perf.note_full_hours gio gan nhat) | none (bo note). Khac full thi co
+    notes_truncated.
     """
+    # TM - #BAMCP-PERF - R3: kiem tra truoc khi doc DB
+    note_mode = perf_logic.choice(notes or "full", perf_logic.NOTE_MODES, "notes")
+    out = _get_setups(symbol, status, date)
+    if note_mode != "full":
+        cutter = _note_cutter(note_mode)
+        out = {**out, "setups": cutter.setups(out["setups"]), "notes_truncated": cutter.count}
+    return out
+
+
+def _get_setups(symbol: str, status: str, date: str) -> dict[str, Any]:
+    """Than cua get_setups (TM - #BAMCP-PERF - get_analysis_pack dung chung)."""
     sym = _resolve_symbol(symbol) if symbol else None
     if status or date:
         rows = SETUPS.list(symbol=sym, status=status or None, bias_date=date or None)
@@ -5231,29 +5409,101 @@ async def _dash_positions(symbol: str) -> dict[str, Any]:
     return {"enabled": True, "positions": rows, "unrealized_pnl": total}
 
 
+# TM - #BAMCP-PERF - R4: lay nen tang dan tu mot moc thoi gian
+def _chart_window(symbol: str, tf: str, day: str, from_time: Any) -> dict[str, Any]:
+    """Moc from_time -> so nen can lay (toi da MAX_BARS). 'tr_update' = tr.updated_at tru
+    perf.tr_update_overlap_bars nen; TR chua tung update thi lay tr.since."""
+    span = _tf_ms(tf)
+    text = str(from_time).strip()
+    if text.lower() == "tr_update":
+        tr = PLANS.tr_at(symbol, _day_window_ms(day)[1])
+        if tr is None:
+            raise ValueError(f"from_time='tr_update' can TR khoa cua {symbol} - chua co TR, truyen moc thoi "
+                             "gian ('YYYY-MM-DD HH:MM' gio VN, ISO, epoch ms) hoac bo trong de dung bars")
+        updated, created = tr.get("updated_at"), tr.get("created_at")
+        if updated and created and int(updated) > int(created):
+            from_ms = int(updated) - int(PERF["tr_update_overlap_bars"]) * span
+        else:
+            from_ms = int(tr["since"])
+    else:
+        from_ms = _parse_moment(text)
+        if from_ms is None:
+            raise ValueError(f"from_time khong doc duoc: {from_time!r} - dung 'YYYY-MM-DD HH:MM' gio VN, ISO, "
+                             "epoch ms hoac 'tr_update'")
+    end_ms = _day_window_ms(day)[1] + 86_400_000 if day < _today() else int(time.time() * 1000)
+    need = perf_logic.bars_needed(from_ms, end_ms, span)
+    # Them 2 nen du phong khi kho nen co lo; nen dem SMA20 phia truoc do _chart_build tu lay
+    return {"from_ms": int(from_ms), "bars": max(1, min(need + 2, dashboard_logic.MAX_BARS)),
+            "truncated": need > dashboard_logic.MAX_BARS, "span": span}
+
+
+def _note_limiter() -> perf_logic.NoteLimiter:
+    """TM - #BAMCP-PERF - R7: perf.note_limits + perf.note_limit_mode (warn | truncate | off)."""
+    return perf_logic.NoteLimiter(PERF["note_limits"], str(PERF["note_limit_mode"]))
+
+
+def _with_warnings(out: dict[str, Any], extra: list[str]) -> dict[str, Any]:
+    if extra:
+        out["warnings"] = list(out.get("warnings") or []) + extra
+    return out
+
+
+def _note_cutter(mode: str) -> perf_logic.NoteCutter:
+    """TM - #BAMCP-PERF - R3: note cap nhat trong perf.note_full_hours gio gan nhat thi giu day du."""
+    now = int(time.time() * 1000)
+    return perf_logic.NoteCutter(mode, int(PERF["note_short_chars"]),
+                                 now - int(float(PERF["note_full_hours"]) * 3_600_000), _parse_moment)
+
+
 async def _chart_data(symbol: str, timeframe: str, bars: Any, day: Any, include_forming: bool,
-                      revision: Any, *, positions: bool = True) -> dict[str, Any]:
+                      revision: Any, *, positions: bool = True,
+                      # TM - #BAMCP-PERF - R2/R3/R4: mac dinh = hanh vi cu (dashboard goi khong truyen)
+                      include: str = "all", vol: str = "array", notes: str = "full",
+                      from_time: Any = "") -> dict[str, Any]:
     tf = _validate_timeframe(str(timeframe or "1h"))
     try:
         count = int(bars)
     except (TypeError, ValueError):
         raise ValueError(f"bars phai la so, nhan duoc {bars!r}") from None
     count = max(1, min(count, dashboard_logic.MAX_BARS))
-    core = _chart_core(symbol, tf, count, _dash_day(day), bool(include_forming), _chart_revision(revision))
+    # TM - #BAMCP-PERF - R2/R3/R4
+    parts = perf_logic.parse_parts(include, perf_logic.CHART_PARTS, "include")
+    vol_mode = perf_logic.choice(vol or "array", perf_logic.VOL_MODES, "vol")
+    note_mode = perf_logic.choice(notes or "full", perf_logic.NOTE_MODES, "notes")
+    day_text = _dash_day(day)
+    window = _chart_window(symbol, tf, day_text, from_time) if str(from_time or "").strip() else None
+    if window is not None:
+        count = window["bars"]
+    core = _chart_core(symbol, tf, count, day_text, bool(include_forming), _chart_revision(revision))
     out = {**core, "freshness": _chart_freshness(core, int(time.time() * 1000))}
     if positions:
-        out["positions"] = await _dash_positions(symbol)
+        # TM - #BAMCP-PERF - R2: khong lay positions thi khong goi san
+        if parts is None or "positions" in parts:
+            out["positions"] = await _dash_positions(symbol)
         # TM - #OFF-PLAN - Marker cam diem vao lenh ngoai ke hoach. Chi chu tai khoan (lo vi the), khong
         # vao cache chung cua chart. Khong sua list cua core: core dang nam trong cache.
-        extra = _op_markers(symbol, core["date"])
+        extra = _op_markers(symbol, core["date"]) if parts is None or "markers" in parts else None
         if extra:
             out["markers"] = sorted(core["markers"] + extra, key=lambda m: m["t"])
+    # TM - #BAMCP-PERF - R2/R3/R4: chi bien doi khi co tham so moi; tao dict moi, core trong cache giu nguyen
+    if window is not None:
+        out = perf_logic.slice_from(out, window["from_ms"], window["span"], window["truncated"])
+    if parts is not None:
+        out = perf_logic.select_parts(out, parts)
+    out = perf_logic.apply_vol(out, vol_mode)
+    if note_mode != "full":
+        cutter = _note_cutter(note_mode)
+        out = cutter.payload(out)
+        out["notes_truncated"] = cutter.count
     return out
 
 
 @_tool_with_reasons()
 async def get_chart_data(symbol: str = "", timeframe: str = "1h", bars: int = 96, date: str = "",
-                         include_forming: bool = False, revision: int | str | None = None) -> dict[str, Any]:
+                         include_forming: bool = False, revision: int | str | None = None,
+                         # TM - #BAMCP-PERF - R2/R3/R4
+                         include: str = "all", vol: str = "array", notes: str = "full",
+                         from_time: str = "") -> dict[str, Any]:
     """Mot lan goi du du lieu de ve bieu do: nen + bias + setup + kich ban + TR khoa + muc HTF + vi the.
 
     Dung cai nay khi can ve bieu do, thay vi ghep nhieu tool. Cung nguon voi trang dashboard.
@@ -5276,8 +5526,24 @@ async def get_chart_data(symbol: str = "", timeframe: str = "1h", bars: int = 96
       ref, phase, ...}; tr.prob_accumulation, tr.prob_distribution, tr.prob_evidence. prob_history: cac lan
       xac suat doi trong ngay {at, prob_accumulation, prob_distribution, plan_revision}. Setup co label,
       branch; PRUNED la setup bi loai vi nguoc nhanh TR (dashboard an mac dinh).
+    TM - #BAMCP-PERF: tham so moi, mac dinh = ket qua nhu cu.
+      include: "all" hoac danh sach cach dau phay trong candles, plan, tr, markers, htf_levels,
+        positions, prob_history, freshness. plan = bias + setups + scenarios + plan.revisions. Luon tra
+        symbol, timeframe, date, dashboard_url, freshness. Khong lay positions thi khong goi san.
+      vol: array (vol_avg + vol_spike nhu cu) | ratio (bo vol_avg, them cot "vr" = vol / SMA20 20 nen
+        truoc, giu vol_spike) | none (bo vol_avg lan vol_spike). Khac array thi is_closed la 1/0.
+      notes: full | short (moi note cat con perf.note_short_chars ky tu + "…", tru doi tuong cap nhat
+        trong perf.note_full_hours gio gan nhat) | none (bo han). Ap cho tr.note, tr.events[].note,
+        tr.phases[].note, tr.prob_evidence[].note, setups[].note, scenarios[].condition,
+        scenarios[].points[].note. Khac full thi co notes_truncated = so chuoi bi cat / bo.
+      from_time: lay nen tu moc nay toi nay (bo qua bars, toi da 500). 'YYYY-MM-DD HH:MM' gio VN, ISO,
+        epoch ms, hoac 'tr_update' = tr.updated_at tru perf.tr_update_overlap_bars nen (TR chua update
+        thi tr.since). Kem range {from_t, to_t, count, truncated}; vr / vol_avg nen dau van du SMA20.
+      Vi du: lay them nen M15 = get_chart_data(timeframe="15m", include="candles", vol="ratio",
+        from_time="2026-11-20 08:00"); xem note day du mot event cu = include="tr", notes="full".
     """
-    return await _chart_data(_resolve_symbol(symbol), timeframe, bars, date, include_forming, revision)
+    return await _chart_data(_resolve_symbol(symbol), timeframe, bars, date, include_forming, revision,
+                             include=include, vol=vol, notes=notes, from_time=from_time)
 
 
 def _scenario_anchor(symbol: str, tf: str) -> tuple[int, int]:
@@ -5563,6 +5829,8 @@ def update_tr(symbol: str, tr_id: str = "", schematic: str = "", status: str = "
       Giu undetermined toi khi co bang chung (SPRING/SOS -> accumulation; UTAD/SOW -> distribution).
     status: hypothesis | confirmed | failed | completed. note: nhan dinh tong the ve TR.
     levels: {creek?, ice?, ar_level?, st_level?} gop vao muc dang co, null = xoa muc.
+    TM - #BAMCP-PERF: note dai qua perf.note_limits (event 400, phase 300, tr 1200, evidence 300 ky tu)
+      thi them warnings; perf.note_limit_mode = warn (mac dinh, van luu du) | truncate (cat roi luu) | off.
     add_events: [{type, t, price, tf?, status?, note?, confirmed_by?}]. t = gio mo cua nen DA DONG
       cua tf (mac dinh = khung TR), price nam trong [low, high] cua nen do. Server tu tinh side, seq,
       vol_ratio (vol / SMA20 20 nen truoc), spread_ratio, close_pct. Mac dinh status tentative.
@@ -5593,6 +5861,15 @@ def update_tr(symbol: str, tr_id: str = "", schematic: str = "", status: str = "
       Server tinh prob_accumulation = Σacc / Σ x 100 (lam tron), prob_distribution = 100 - acc, luu lich
       su gan plan revision. Day la diem bang chung, chua hieu chinh thong ke - noi ro khi bao cao.
     """
+    # TM - #BAMCP-PERF - R7: gioi han do dai note (warn: luu du + canh bao; truncate: cat roi luu)
+    limiter = _note_limiter()
+    note = limiter.text(note, "tr", "TR")
+    phases = limiter.items(phases, "phase", lambda i, p: f"pha {p.get('phase') or i}")
+    add_events = limiter.items(add_events, "event", lambda i, e: perf_logic.event_label(i, e, "add_events"))
+    update_events = limiter.items(update_events, "event",
+                                  lambda i, e: perf_logic.event_label(i, e, "update_events"))
+    prob_evidence = limiter.items(prob_evidence, "evidence",
+                                  lambda i, e: f"prob_evidence[{i}] {e.get('factor') or ''}".strip())
     fields: dict[str, Any] = {}
     if str(schematic or "").strip():
         fields["schematic"] = schematic
@@ -5605,8 +5882,9 @@ def update_tr(symbol: str, tr_id: str = "", schematic: str = "", status: str = "
     # TM - #TR-BRANCH - Diem bang chung xac suat
     if prob_evidence is not None:
         fields["prob_evidence"] = prob_evidence
-    return _update_tr(_resolve_symbol(symbol), tr_id, fields, phases, add_events, update_events,
-                      {"tr_high": tr_high, "tr_low": tr_low, "since": since})
+    out = _update_tr(_resolve_symbol(symbol), tr_id, fields, phases, add_events, update_events,
+                     {"tr_high": tr_high, "tr_low": tr_low, "since": since})
+    return _with_warnings(out, limiter.warnings)
 
 
 def _delete_tr_event(symbol: str, event_id: str, reason: str) -> dict[str, Any]:
@@ -5726,9 +6004,15 @@ def save_scenarios(symbol: str, scenarios: list[dict[str, Any]], replace: bool =
       TM - #TR-BRANCH: tr nhan them prob_evidence nhu update_tr; ghi TR xong cung xet nhanh va loai setup
       nguoc nhanh nhu update_tr (ket qua o branch, prob).
     Tra ve codes, warnings, rejected, tr (day du), dashboard_url.
+    TM - #BAMCP-PERF: condition dai qua perf.note_limits.scenario_condition, note trong tr qua
+      perf.note_limits (tr / event / phase / evidence) thi them warnings (warn: luu du; truncate: cat).
     """
-    return _save_scenarios(_resolve_symbol(symbol), scenarios, bool(replace), _dash_day(bias_date), tr,
-                           old_tr_status)
+    # TM - #BAMCP-PERF - R7
+    limiter = _note_limiter()
+    scenarios = limiter.items(scenarios, "scenario_condition", lambda i, s: f"scenarios[{i}]", field="condition")
+    tr = limiter.tr(tr, "tr.")
+    return _with_warnings(_save_scenarios(_resolve_symbol(symbol), scenarios, bool(replace), _dash_day(bias_date),
+                                          tr, old_tr_status), limiter.warnings)
 
 
 def _review_bars(symbol: str, window: tuple[int, int | None]) -> list[dict[str, Any]]:
@@ -6621,8 +6905,20 @@ async def http_admin(request):
         symbol_rule_keys=SYMBOL_RULE_KEYS,
         initial_timeframes=KL["timeframes"],
         nav=_admin_nav(),
+        # TM - #BAMCP-PERF - R8: bang so do tool MCP 24h; loi doc thi an bang, khong lam hong trang
+        metrics=_admin_metrics(),
     )
     return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+
+def _admin_metrics() -> dict[str, Any] | None:
+    if not PERF["metrics"].get("enabled", True):
+        return None
+    try:
+        return get_tool_metrics(days=1)
+    except Exception as exc:
+        print(f"BAMCP admin tool_metrics loi: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
 
 
 @mcp.custom_route(ADMIN_SAVE_PATH, methods=["POST"])
@@ -8733,27 +9029,35 @@ async def http_of_stream(request, session):
 # ---------------------------------------------------------------- order flow: MCP tools
 
 @_tool_with_reasons()
-def get_orderflow_status() -> dict[str, Any]:
+def get_orderflow_status(symbol: str = "", include_jobs: bool = True) -> dict[str, Any]:
     """Trang thai collector order flow (process bamcp-orderflow) cho tung cap.
 
     connected / collector_live: collector con ghi heartbeat. stale = khong co event qua 60 giay: so lieu
     order flow dang cu, noi ra truoc khi dung. has_book = da co heatmap (chi co tu luc collector chay, khong
     backfill duoc). Cac tool order flow khac deu tra data_coverage cho khoang duoc hoi.
+    TM - #BAMCP-PERF: symbol = chi tra cap do (bo trong = moi cap). include_jobs = false bo backfill_jobs.
     """
     cfg = _of_cfg()
     store = _of_store()
+    # TM - #BAMCP-PERF - R5: loc theo cap; cap chua bat order flow thi bao nhu cac tool order flow khac
+    want = _of_symbol(symbol)["symbol"] if str(symbol or "").strip() else None
     rows = []
     for sym in cfg["symbols"]:
+        if want and sym["symbol"] != want:
+            continue
         info = _of_info(sym["symbol"])
         rows.append({k: (_of_iso(v) if k.endswith(("_ts", "_from", "_to", "_at")) and isinstance(v, int) else v)
                      for k, v in info.items() if k not in ("configured",)})
-    jobs = [{"id": j["id"], "symbol": j["symbol"], "from_date": j["from_date"], "to_date": j["to_date"],
-             "status": _of_job_state(j)["status"], "progress": j["progress"], "message": j["message"]}
-            for j in store.jobs(5)]
-    return {"enabled": cfg["enabled"], "symbols": rows, "db_size_mb": round(store.size_bytes() / 1e6, 1),
-            "config_source": cfg["source"], "config_error": OF_CONFIG.last_error or None, "backfill_jobs": jobs,
-            "note": ("Order flow dang tat (orderflow.enabled = false)." if not cfg["enabled"]
-                     else "Collector chay process rieng; so lieu chi moi khi collector_live = true.")}
+    out = {"enabled": cfg["enabled"], "symbols": rows, "db_size_mb": round(store.size_bytes() / 1e6, 1),
+           "config_source": cfg["source"], "config_error": OF_CONFIG.last_error or None}
+    if include_jobs:
+        out["backfill_jobs"] = [{"id": j["id"], "symbol": j["symbol"], "from_date": j["from_date"],
+                                 "to_date": j["to_date"], "status": _of_job_state(j)["status"],
+                                 "progress": j["progress"], "message": j["message"]}
+                                for j in store.jobs(5) if not want or j["symbol"] == want]
+    out["note"] = ("Order flow dang tat (orderflow.enabled = false)." if not cfg["enabled"]
+                   else "Collector chay process rieng; so lieu chi moi khi collector_live = true.")
+    return out
 
 
 @_tool_with_reasons()
@@ -8822,18 +9126,21 @@ def get_orderflow_summary(symbol: str = "", lookback_min: int = 60) -> dict[str,
 
 @_tool_with_reasons()
 def get_liquidity_walls(symbol: str = "", range_pct: float = 0.03, min_persist_min: float = 15,
-                        include_inactive: bool = False) -> dict[str, Any]:
+                        include_inactive: bool = False, inactive_limit: int = 0) -> dict[str, Any]:
     """Tuong thanh khoan trong so lenh: bucket co qty >= wall_k x median qty cac bucket cung phia trong range,
     ton tai lien tuc >= min_persist_min phut (cho phep dut 2 snapshot). Xet trong max(60, 3 x min_persist_min) phut gan nhat.
 
     status: ACTIVE (con), PULLED (giam >= 70% trong <= 30 giay khi gia cach <= 0.3% ma khop tai muc < 30% luong
     giam - dau hieu spoof), CONSUMED (khop tai muc >= 50% luong giam - bi an that), FADED (giam dan khi gia o xa).
     include_inactive=false chi tra tuong ACTIVE. Chi co khi collector da chay du lau (khong backfill so lenh).
+    TM - #BAMCP-PERF: inactive_limit = N > 0 (cung include_inactive=true): giu moi tuong ACTIVE, chi lay N tuong
+    khong ACTIVE gan gia nhat, bo ban FADED trung price + side voi mot tuong ACTIVE. 0 = tat ca (nhu cu).
     """
     sym = _of_symbol(symbol)
     out = _of_walls(sym["symbol"], float(range_pct), float(min_persist_min), bool(include_inactive))
     size = sym["bucket_size"]
-    walls = [_of_wall_view(w, size) for w in out["walls"]]
+    # TM - #BAMCP-PERF - R5: so sanh price sau khi lam tron theo bucket, giong ban tra ve
+    walls = perf_logic.walls_filter([_of_wall_view(w, size) for w in out["walls"]], int(inactive_limit or 0))
     return {**_of_head(sym["symbol"], out["start"], out["end"], "book"),
             "mid": orderflow_logic.round_price(out["mid"], size / 100), "snapshot_at": _of_iso(out["snap_ts"]),
             "wall_k": sym["wall_k"], "bucket_size": size, "count": len(walls), "walls": walls[:40],
@@ -8853,6 +9160,11 @@ def get_cvd(symbol: str = "", from_time: str = "", to_time: str = "", res_sec: i
     res_sec = int(res_sec)
     if (end - start) / (res_sec * 1000) > 500:
         raise ValueError(f"qua 500 diem voi res_sec={res_sec}: tang res_sec hoac thu hep khoang")
+    return _of_cvd_view(sym, start, end, res_sec)
+
+
+def _of_cvd_view(sym: dict[str, Any], start: int, end: int, res_sec: int) -> dict[str, Any]:
+    """Than cua get_cvd (TM - #BAMCP-PERF - get_analysis_pack tinh phan ky tren ca chuoi roi cat duoi)."""
     out = _of_cvd(sym["symbol"], start, end, res_sec)
     size = sym["bucket_size"]
     points = out["points"]
@@ -8985,6 +9297,335 @@ def _of_start_backfill(symbol: str, from_date: str, to_date: str) -> dict[str, A
     _OF_PROCS[job["id"]] = proc
     store.update_job(job["id"], pid=proc.pid, message="da khoi chay")
     return {**job, "pid": proc.pid, "message": "da khoi chay"}
+
+
+# ---------------------------------------------------------------- perf: goi phan tich + do dac
+# TM - #BAMCP-PERF - R6 get_analysis_pack, R8 get_tool_metrics
+
+PACK_SECTIONS = ("rules", "today", "positions", "plan", "tr", "candles", "context", "htf_levels", "gann",
+                 "orderflow")
+PACK_FRESH_TFS = ("1w", "1d", "4h", "1h", "15m", "5m")
+PACK_CANDLE_DROP = ("symbol", "timeframe", "date", "dashboard_url", "time_zone", "day_start_ms", "last_m5",
+                    "freshness")
+
+
+def _pack_error(exc: BaseException) -> dict[str, str]:
+    return {"error": str(exc) or type(exc).__name__}
+
+
+async def _pack_part(job: Any) -> Any:
+    """Co lap loi: mot phan hong thi phan do la {"error"}, ca goi van tra ve."""
+    try:
+        return await job
+    except Exception as exc:
+        return _pack_error(exc)
+
+
+def _pack_freshness(sym: str, now: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for tf in PACK_FRESH_TFS:
+        bar = _last_closed(sym, tf)
+        if bar is None:
+            out[tf] = None
+            continue
+        span = _tf_ms(tf)
+        age_ms = now - (int(bar["t"]) + span)
+        out[tf] = {"last_closed": datetime.fromtimestamp(int(bar["t"]) / 1000, TZ).strftime("%Y-%m-%d %H:%M"),
+                   "age_minutes": round(age_ms / 60000, 1), "stale": age_ms > 2 * span}
+    return out
+
+
+async def _pack_positions(sym: str) -> dict[str, Any]:
+    """Vi the mo cua DUNG cap: doc rieng cap do va loc theo tracked_symbol."""
+    if not _account_enabled():
+        return {"enabled": False, "positions": []}
+    data = await _open_positions([sym])
+    rows = [r for r in data["positions"] if r.get("tracked_symbol") == sym]
+    out: dict[str, Any] = {"enabled": True, "exchange": data["exchange"], "open_positions": len(rows),
+                           "positions": rows, "checked_at": data["checked_at"]}
+    if data["errors"].get(sym):
+        out["error"] = data["errors"][sym]
+    if (data.get("skipped") or {}).get(sym):
+        out["skipped"] = data["skipped"][sym]
+    return out
+
+
+def _pack_context(sym: str) -> dict[str, Any]:
+    cfg = PERF["pack"]
+    keep = max(1, int(cfg["context_swings"]))
+    out: dict[str, Any] = {}
+    for tf in cfg["context_timeframes"]:
+        try:
+            ctx = _build_context(sym, str(tf).lower())
+            if ctx.get("error"):
+                out[tf] = {"error": ctx["error"]}
+                continue
+            out[tf] = {"last_closed_bar": ctx["last_closed_bar"], "range": ctx["range"], "vsa": ctx["vsa"],
+                       "swing_highs": ctx["swing_highs"][-keep:], "swing_lows": ctx["swing_lows"][-keep:]}
+        except Exception as exc:
+            out[tf] = _pack_error(exc)
+    if GANN_ENABLED and sym in _gann_symbols():
+        try:
+            out["swing_state"] = _gann_swing_brief(sym)
+        except Exception as exc:
+            out["swing_state"] = _pack_error(exc)
+    return out
+
+
+def _pack_gann(sym: str) -> dict[str, Any]:
+    _gann_require()
+    sym = _gann_symbol(sym)
+    cfg = PERF["pack"]
+    out: dict[str, Any] = {}
+    try:
+        windows = get_time_windows(symbol=sym, max_windows=int(cfg["time_windows_top"]), verbose=False)
+        out["time_windows"] = {k: v for k, v in windows.items() if k not in ("symbol", "config_version")}
+    except Exception as exc:
+        out["time_windows"] = _pack_error(exc)
+    try:
+        levels = _sq9_levels(sym, "", "auto", 0, 0, 0, 12)
+        out["sq9"] = {k: levels.get(k) for k in perf_logic.SQ9_PACK_KEYS}
+    except Exception as exc:
+        out["sq9"] = _pack_error(exc)
+    pivots: dict[str, Any] = {}
+    for tf in cfg["pivot_timeframes"]:
+        try:
+            pivots[tf] = get_pivots(symbol=sym, timeframe=tf, limit=int(cfg["pivots_per_tf"]))["pivots"]
+        except Exception as exc:
+            pivots[tf] = _pack_error(exc)
+    out["pivots"] = pivots
+    return out
+
+
+def _pack_brief(block: dict[str, Any]) -> dict[str, Any]:
+    """Moi phan order flow chi giu data_coverage tom tat {has_gap, gap_count, data_from}."""
+    out = dict(block)
+    for key in ("data_coverage", "book_coverage"):
+        if key in out:
+            out[key] = perf_logic.coverage_brief(out[key])
+    out.pop("symbol", None)
+    return out
+
+
+def _pack_orderflow(sym: str, tr_since: int | None) -> dict[str, Any]:
+    cfg = PERF["pack"]
+    status = get_orderflow_status(symbol=sym, include_jobs=False)
+    row = status["symbols"][0] if status["symbols"] else {}
+    out: dict[str, Any] = {"status": {"enabled": status["enabled"], **row}}
+    if not (status["enabled"] and row.get("collector_live") and not row.get("stale")):
+        out["note"] = ("collector khong live hoac so lieu cu (stale) - bo qua volume_profile, cvd, absorption, "
+                       "walls, summary. Noi ro truoc khi dung order flow.")
+        return out
+    now = _of_now()
+    # Chua toi da OF_MAX_RANGE_DAYS: chua 1 ngay du phong vi tool tu lay "bay gio" muon hon vai ms
+    since = max(int(tr_since), now - (OF_MAX_RANGE_DAYS - 1) * OF_DAY_MS) if tr_since else now - OF_DAY_MS
+    # Mac dinh 0.03 cua get_liquidity_walls vuot depth_range_pct cua cap hep (XAUUSDT 0.02) -> lay theo cap
+    wall_range = min(0.03, float(_of_symbol(sym)["depth_range_pct"]))
+    jobs = {
+        "volume_profile": lambda: get_volume_profile(symbol=sym, from_time=str(since)),
+        "cvd": lambda: _pack_cvd(sym, since, now),
+        "absorption": lambda: _pack_absorption(sym, now),
+        "walls": lambda: get_liquidity_walls(symbol=sym, range_pct=wall_range, include_inactive=True,
+                                             inactive_limit=int(cfg["walls_inactive_limit"])),
+        "summary": lambda: get_orderflow_summary(symbol=sym, lookback_min=int(cfg["summary_lookback_min"])),
+    }
+    for name, job in jobs.items():
+        try:
+            out[name] = _pack_brief(job())
+        except Exception as exc:
+            out[name] = _pack_error(exc)
+    return out
+
+
+def _pack_cvd(sym: str, start: int, end: int) -> dict[str, Any]:
+    """CVD tu tr.since: phan ky xet tren ca chuoi, chi tra perf.pack.cvd_points diem cuoi."""
+    cfg = PERF["pack"]
+    full = _of_cvd_view(_of_symbol(sym), start, end, int(cfg["cvd_res_sec"]))
+    keep = max(1, int(cfg["cvd_points"]))
+    return {**full, "series": full["series"][-keep:], "series_truncated": max(0, len(full["series"]) - keep)}
+
+
+def _pack_absorption(sym: str, now: int) -> dict[str, Any]:
+    cfg = PERF["pack"]
+    hours = max(1, min(24, int(cfg["absorption_hours"])))
+    full = get_absorption_events(symbol=sym, from_time=str(now - hours * 3_600_000), to_time=str(now))
+    top = sorted(full["events"], key=lambda e: -float(e.get("aggressor_qty") or 0))[:int(cfg["absorption_top"])]
+    return {**full, "events": top, "returned": len(top)}
+
+
+async def _pack_chart(sym: str, parts: set[str], m15_from: str, cutter: perf_logic.NoteCutter
+                      ) -> dict[str, Any]:
+    """Mot lan doc chart 15m cho candles 15m + plan + tr + htf_levels, roi 1h / 4h chi lay nen."""
+    cfg = PERF["pack"]
+    out: dict[str, Any] = {}
+    want = {"candles": "candles", "plan": "plan", "tr": "tr", "htf_levels": "htf_levels"}
+    include = [want[p] for p in ("candles", "plan", "tr", "htf_levels") if p in parts]
+    if "tr" in parts:
+        include.append("prob_history")
+    start, note = (m15_from or "").strip(), None
+    if start.lower() == "tr_update" and PLANS.tr_at(sym, _day_window_ms(_today())[1]) is None:
+        start, note = "", f"chua co TR khoa - lay {int(cfg['m15_bars'])} nen M15"
+    try:
+        m15 = await _chart_data(sym, "15m", int(cfg["m15_bars"]), "", False, None, positions=False,
+                                include=",".join(include), vol="ratio",
+                                from_time=start if "candles" in parts else "")
+    except Exception as exc:
+        return {p: _pack_error(exc) for p in parts & {"candles", "plan", "tr", "htf_levels"}}
+    if "candles" in parts:
+        frames: dict[str, Any] = {"15m": {k: v for k, v in m15.items() if k not in PACK_CANDLE_DROP and
+                                          (k in perf_logic.CHART_PARTS["candles"] or k == "range")}}
+        if note:
+            frames["15m"]["note"] = note
+        for tf, bars in (("1h", cfg["h1_bars"]), ("4h", cfg["h4_bars"])):
+            try:
+                data = await _chart_data(sym, tf, int(bars), "", False, None, positions=False,
+                                         include="candles", vol="ratio")
+                frames[tf] = {k: v for k, v in data.items() if k not in PACK_CANDLE_DROP}
+            except Exception as exc:
+                frames[tf] = _pack_error(exc)
+        out["candles"] = frames
+
+    def plan() -> dict[str, Any]:
+        active = _get_setups(sym, "active", "")
+        return {"bias": m15.get("bias"), "setups": cutter.setups(active["setups"]),
+                "scenarios": cutter.scenarios(m15.get("scenarios") or []),
+                "revisions": (m15.get("plan") or {}).get("revisions") or []}
+
+    def tr() -> dict[str, Any] | None:
+        locked = cutter.tr(m15.get("tr"))
+        return {**locked, "prob_history": m15.get("prob_history") or []} if locked else None
+
+    for part, build in (("plan", plan), ("tr", tr), ("htf_levels", lambda: m15.get("htf_levels"))):
+        if part in parts:
+            try:
+                out[part] = build()
+            except Exception as exc:
+                out[part] = _pack_error(exc)
+    return out
+
+
+@_tool_with_reasons()
+async def get_analysis_pack(symbol: str, m15_from: str = "tr_update", notes: str = "short",
+                            sections: str = "all") -> dict[str, Any]:
+    """TM - #BAMCP-PERF: MOT lan goi tra moi thu buoc 1 (lay du lieu) cua quy trinh phan tich can, dang gon.
+
+    Thay chuoi get_chart_data 15m/1h/4h + get_setups + get_rules + get_today_status + get_positions +
+    get_context + Gann + order flow. Goi refresh_data(symbol) truoc.
+    symbol: BAT BUOC (moi cap mot goi).
+    m15_from: moc nen M15 - 'tr_update' (mac dinh) = tr.updated_at tru perf.tr_update_overlap_bars nen (TR
+      chua update thi tr.since; chua co TR thi perf.pack.m15_bars nen), hoac 'YYYY-MM-DD HH:MM' gio VN /
+      ISO / epoch ms, bo trong = perf.pack.m15_bars nen.
+    notes: short (mac dinh: note cat con perf.note_short_chars ky tu + "…", tru doi tuong cap nhat trong
+      perf.note_full_hours gio) | full | none. Can note day du mot event cu: get_chart_data(include="tr",
+      notes="full").
+    sections: "all" hoac danh sach cach dau phay trong rules, today, positions, plan, tr, candles, context,
+      htf_levels, gann, orderflow (phan tich lai giua ngay chi lay phan can). meta luon co.
+    Khoa:
+      meta {symbol, generated_at gio VN, freshness tung khung, dashboard_url}
+      rules = get_rules(compact=true); today = get_today_status(compact=true)
+      positions = vi the mo THAT cua dung cap (loc theo tracked_symbol)
+      plan {bias, setups (active, nhu get_setups), scenarios (active), revisions}
+      tr = TR khoa (events, phases, levels, prob_*, branch, redraw_rule) + prob_history trong ngay
+      candles {"15m": tu m15_from, "1h": 96 nen, "4h": 60 nen}: cot [t,o,h,l,c,v,is_closed 1/0,vr],
+        vr = vol / SMA20 20 nen truoc; chi nen is_closed=1 moi dung cho VSA
+      context {1w, 1d, 4h: last_closed_bar, range, vsa, 3 swing high/low gan nhat; swing_state}
+      htf_levels nhu get_chart_data
+      gann {time_windows top 3 (verbose=false), sq9 (nearest_*, strongest_*, note), pivots 1w/1d 5 moi nhat}
+      orderflow {status; khi collector_live va khong stale: volume_profile + cvd (tu tr.since, M15, 96 diem
+        cuoi + divergence tren ca chuoi), absorption (24h, top 10 theo qty), walls (ACTIVE + 5 tuong khong
+        ACTIVE gan gia), summary (240')}; moi phan giu data_coverage {has_gap, gap_count, data_from}
+    Co lap loi: phan nao loi thi phan do la {"error": "..."}, cac phan khac van tra.
+    Kem notes_truncated, size_chars (do dai JSON) va elapsed_ms.
+    """
+    started = time.perf_counter()
+    if not str(symbol or "").strip():
+        raise ValueError("symbol la bat buoc - moi cap mot goi, vd get_analysis_pack(symbol=\"BTCUSDT\")")
+    sym = _resolve_symbol(symbol)
+    wanted = perf_logic.parse_parts(sections, PACK_SECTIONS, "sections")
+    parts = set(PACK_SECTIONS) if wanted is None else wanted
+    cutter = _note_cutter(perf_logic.choice(notes or "short", perf_logic.NOTE_MODES, "notes"))
+    now = int(time.time() * 1000)
+    tr_anchor = PLANS.tr_at(sym, _day_window_ms(_today())[1]) if "orderflow" in parts else None
+
+    async def rules_job() -> dict[str, Any]:
+        return get_rules(symbol=sym, compact=True)
+
+    async def today_job() -> dict[str, Any]:
+        return perf_logic.today_compact(await _today_status("", sym, "", ""))
+
+    def htf_job() -> dict[str, Any]:
+        """context (swing_state) va gann cung doc / ghi cache pivot Gann: chay tuan tu trong mot thread."""
+        got: dict[str, Any] = {}
+        for part, fn in (("context", _pack_context), ("gann", _pack_gann)):
+            if part in parts:
+                try:
+                    got[part] = fn(sym)
+                except Exception as exc:
+                    got[part] = _pack_error(exc)
+        return got
+
+    # Phan doc san (today, positions) va phan nang (Gann, order flow) chay song song; phan dong bo nang
+    # chay trong thread de khong chan event loop (dashboard, watcher van chay trong luc tao goi).
+    jobs: dict[str, Any] = {}
+    if "rules" in parts:
+        jobs["rules"] = rules_job()
+    if "today" in parts:
+        jobs["today"] = today_job()
+    if "positions" in parts:
+        jobs["positions"] = _pack_positions(sym)
+    if parts & {"context", "gann"}:
+        jobs["_htf"] = asyncio.to_thread(htf_job)
+    if "orderflow" in parts:
+        jobs["orderflow"] = asyncio.to_thread(_pack_orderflow, sym, int(tr_anchor["since"]) if tr_anchor else None)
+    chart_parts = parts & {"candles", "plan", "tr", "htf_levels"}
+    if chart_parts:
+        jobs["_chart"] = _pack_chart(sym, chart_parts, m15_from, cutter)
+
+    names = list(jobs)
+    found = dict(zip(names, await asyncio.gather(*(_pack_part(jobs[n]) for n in names))))
+    for group, members in (("_htf", parts & {"context", "gann"}), ("_chart", chart_parts)):
+        block = found.pop(group, None)
+        for part in members if block is not None else ():
+            found[part] = block[part] if part in block else block   # ca nhom loi thi moi phan nhan loi do
+
+    out: dict[str, Any] = {"meta": {"symbol": sym,
+                                    "generated_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                                    "freshness": _pack_freshness(sym, now),
+                                    "dashboard_url": _dash_url(sym, "", "live", "15m")}}
+    for part in PACK_SECTIONS:
+        if part in found:
+            out[part] = found[part]
+    out["notes_truncated"] = cutter.count
+    out["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
+    out["size_chars"] = 0
+    size = len(perf_logic.dumps(perf_logic.round_payload(out) if PERF["round_floats"] else out,
+                                bool(PERF["compact_json"])))
+    out["size_chars"] = size + len(str(size)) - 1
+    return out
+
+
+@_tool_with_reasons()
+def get_tool_metrics(days: int = 1, symbol: str = "") -> dict[str, Any]:
+    """TM - #BAMCP-PERF: so do moi loi goi tool MCP - de kiem chung truoc / sau khi doi quy trinh.
+
+    days: so ngay gan nhat (1..30). symbol: chi loi goi co truyen symbol do (loi goi bo trong symbol
+      khong tinh vao bo loc).
+    Tra ve total {calls, response_chars, avg_chars, avg_ms, p95_ms, errors}, by_tool (xep theo
+    response_chars giam dan), sessions (cac loi goi cach nhau < perf.metrics.session_gap_minutes phut la
+    mot phien, moi nhat truoc). response_chars = do dai text tra ve cho Claude (sau R1 JSON gon).
+    Chinh get_tool_metrics khong duoc ghi vao so do.
+    """
+    span = int(days or 1)
+    if not 1 <= span <= 30:
+        raise ValueError("days phai trong [1, 30]")
+    now = int(time.time() * 1000)
+    since = now - span * 86_400_000
+    sym = str(symbol or "").strip().upper()
+    rows = _metrics_store().rows(since, sym, exclude=PERF_METRICS_SELF)
+    gap = int(float(PERF["metrics"].get("session_gap_minutes") or 10) * 60_000)
+    return {"from": _stamp(since), "to": _stamp(now), "symbol": sym or None,
+            "metrics_enabled": bool(PERF["metrics"].get("enabled", True)),
+            **perf_logic.metrics_summary(rows, gap, _stamp)}
 
 
 @mcp.custom_route(DASH_PATH + "/login", methods=["GET", "POST"])
