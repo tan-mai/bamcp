@@ -29,7 +29,7 @@ Binance (sổ lệnh, lệnh khớp) ─▶ bamcp-orderflow (process riêng) ─
 | Quy định | Chấm lệnh theo quota, SL/TP, R:R. Mỗi lần đổi quy định đều phải có lý do | [rules.md](docs/rules.md) |
 | Setup và cảnh báo | Lưu kế hoạch vào lệnh, server canh trên nến M5 đã đóng rồi báo tin | [setups.md](docs/setups.md) |
 | Dashboard | Vẽ bias, setup, kịch bản lên biểu đồ nến và review theo ngày | [dashboard.md](docs/dashboard.md) |
-| Order flow (Bookmap) | Heatmap thanh khoản, bong bóng lệnh lớn, CVD, volume profile, sổ lệnh trên chart. Collector chạy process riêng | [orderflow.md](docs/orderflow.md) |
+| Order flow (Bookmap) | Heatmap thanh khoản, bong bóng lệnh lớn, CVD, volume profile, sổ lệnh trên chart. Tường thanh khoản có lịch sử từng đợt, vẽ thành thanh ngang đã lọc, preset hiển thị một click. Collector chạy process riêng | [orderflow.md](docs/orderflow.md) |
 | Lệnh ngoài kế hoạch | Đối chiếu vị thế thật với setup trong ngày, báo lệnh lệch kế hoạch kèm mã OP để đánh giá cùng Claude | [off-plan.md](docs/off-plan.md) |
 | Kênh thông báo | Mỗi cặp một topic Telegram / channel Discord, lọc theo mức độ, chống trùng, gom tin, giờ yên lặng, fallback | [notify.md](docs/notify.md) |
 | ORB | Tín hiệu và backtest Opening Range Breakout theo phiên | [orb.md](docs/orb.md) |
@@ -37,6 +37,16 @@ Binance (sổ lệnh, lệnh khớp) ─▶ bamcp-orderflow (process riêng) ─
 | Tài khoản thật (tuỳ chọn) | Đọc vị thế và PnL từ Binance, Bybit, OKX bằng key chỉ đọc | [account.md](docs/account.md) |
 
 Tra cứu: [danh sách tool](docs/tools.md) · [trang admin và bảo mật](docs/admin.md) · [deploy](docs/deploy.md)
+
+### Tường thanh khoản
+
+<!-- TM - #LIQ-WALLS - Tường thanh khoản -->
+
+- **Wall tracker** chạy trong collector `bamcp-orderflow`: sau mỗi snapshot sổ lệnh, dùng lại đúng điều kiện tường của `get_liquidity_walls` (`qty ≥ wall_k × median`, đứt tối đa 2 snapshot). Tường tồn tại ≥ 10 phút được lưu thành một đợt; khi biến mất thì xếp PULLED (nghi spoof) / CONSUMED (bị ăn) / FADED, lỗ dữ liệu ngắn ≤ 90 giây thì nối tiếp, dài hơn thì UNKNOWN.
+- **Bảng mới** `liquidity_walls` trong `orderflow.db`: mỗi đợt một dòng (giá, phía, thời gian, qty max / TB / cuối, × median, khớp tại mức, số lần chạm, trạng thái), giữ 90 ngày.
+- **Config** `orderflow.walls` (`min_store_persist_min`, `eval_interval_sec`, `gap_tolerance_sec`, `score`, `display_defaults`), `orderflow.retention.walls_days` và `walls_cluster_by_tf` theo cặp; sửa được ở `/admin/orderflow`.
+- **Dựng lại lịch sử** từ snapshot đã lưu (heatmap giữ 14 ngày): nút "Dựng lại lịch sử tường" ở `/admin/orderflow`, hoặc `python orderflow_walls.py --symbol BTCUSDT --from "2026-11-15 00:00" --to "2026-11-21 00:00"`. Chạy lại không nhân đôi.
+- Dashboard vẽ tường đã gộp vùng theo khung, mỗi phía vài tường đáng chú ý (`/api/orderflow/walls`); Claude đọc lịch sử qua `get_liquidity_walls(from_time=..., tf=...)`. Chi tiết: [orderflow.md](docs/orderflow.md#tường-thanh-khoản).
 
 ## Chạy thử trên máy
 
@@ -139,5 +149,5 @@ Test không gọi mạng và không đụng `data/` thật. Chúng dùng thư m�
 | `entry_*.py` | Setup, watcher |
 | `notifier.py`, `notify_*.py`, `admin_notify.py` | Kênh thông báo: gửi, route, chống trùng, gom tin, trang admin |
 | `dashboard_*.py`, `static/` | Setup dashboard |
-| `orderflow_*.py`, `admin_orderflow.py`, `static/dashboard/orderflow.js` | Order flow: collector, backfill, DB, logic, trang admin, lớp trên chart |
+| `orderflow_*.py`, `admin_orderflow.py`, `static/dashboard/orderflow.js` | Order flow: collector, backfill, DB, logic, wall tracker / dựng lại lịch sử tường (`orderflow_walls.py`), trang admin, lớp trên chart |
 | `probe.py`, `bamcp_cli.py` | Gọi thử tool và lệnh quản trị từ dòng lệnh |

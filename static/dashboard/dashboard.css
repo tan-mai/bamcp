@@ -343,3 +343,12 @@ body.full { height: 100vh; height: 100dvh; overflow: hidden; }
   .fbar #trSel { flex-basis: 110px; }
   .fbar #resetZoom { display: none; }
 }
+
+/* TM - #LIQ-WALLS - Tường thanh khoản: preset hiển thị, checkbox con một hàng, điều khiển mờ khi lớp tắt */
+.of-presets button { min-width: 0; padding: 3px 9px; white-space: nowrap; }
+.fbar .of-presets { flex: 0 1 auto; overflow-x: auto; }
+.fbar .of-presets button { min-height: 26px; padding: 2px 8px; font-size: 12.5px; }
+.of-inline { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.of-ctl.dim { opacity: .45; }
+.scn-label-ctl { margin-top: 8px; }
+@media (max-width: 640px) { .of-presets button { padding: 3px 6px; font-size: 12px; } }

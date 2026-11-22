@@ -61,6 +61,18 @@
     try { localStorage.setItem("bamcp.dash.hiddenScn", JSON.stringify([...S.hiddenScn].slice(-200))); } catch (e) { /* trinh duyet chan */ }
   }
 
+  // TM - #LIQ-WALLS - Nhan kich ban: Chinh | Tat ca | An (mac dinh Chinh)
+  const SCN_LABEL_MODES = { main: "Chính", all: "Tất cả", none: "Ẩn" };
+  function loadScnLabels() {
+    try {
+      const value = localStorage.getItem("bamcp.dash.scnLabels");
+      return SCN_LABEL_MODES[value] ? value : "main";
+    } catch (e) { return "main"; }
+  }
+  function saveScnLabels() {
+    try { localStorage.setItem("bamcp.dash.scnLabels", S.scnLabels); } catch (e) { /* trinh duyet chan */ }
+  }
+
   function loadPref(key, fallback) {
     try {
       const value = localStorage.getItem("bamcp.dash." + key);
@@ -126,6 +138,9 @@
     layers: loadLayers(),
     // TM - #SCN-TOGGLE - Bat tat duong kich ban
     hiddenScn: loadHiddenScn(),
+    // TM - #LIQ-WALLS - Nhan kich ban: main | all | none; kich ban dang re chuot
+    scnLabels: loadScnLabels(),
+    hoverScn: null,
     markerIndex: {},
     popover: null,
     trFilter: false,
@@ -240,7 +255,8 @@
     const review = S.mode === "review";
     return qs({ symbol: S.symbol, date: S.date, tr_id: S.trId || null, layers: layerQuery(), tf: S.tf,
                 mode: review ? "review" : null, revision: review && S.revision !== "origin" ? S.revision : null,
-                of: OF ? OF.query() : null });  // TM - #BOOKMAP - trang thai checkbox Order Flow
+                of: OF ? OF.query() : null,  // TM - #BOOKMAP - trang thai checkbox Order Flow
+                ...(OF ? OF.extraQuery() : {}) });  // TM - #LIQ-WALLS - preset= va bo loc tuong (wmax, wk, wpm, wdist)
   }
   function syncUrl() {
     if (FULL) {
@@ -413,6 +429,68 @@
 
   const yOf = (price) => candleSeries.priceToCoordinate(price);
 
+  // ---------------------------------------------------------------- bang nhan muc gia
+  // TM - #LIQ-WALLS - Nhan muc gia (POC/VAH/VAL, creek/ice, muc bias/HTF, tuong ACTIVE) cua dashboard.js va
+  // orderflow.js gom vao mot bang roi moi bo tri: hai muc cach nhau < 2px gop mot nhan ("Ice / VAL 57,750"), cac
+  // nhan cach nhau toi thieu 14px, tu doi len / xuong va khong ra ngoai vung plot. Moi nguon ghi de danh sach cua
+  // no moi lan ve (set), nen khong cong don giua cac khung hinh.
+  const LABEL_GAP = 14;
+  const LABEL_MERGE = 2;
+  function layoutLabels(items, height) {
+    const sorted = items.filter((it) => it.y !== null && it.y >= 0 && it.y <= height).sort((a, b) => a.y - b.y);
+    const merged = [];
+    sorted.forEach((it) => {
+      const last = merged[merged.length - 1];
+      if (last && Math.abs(it.y - last.y0) < LABEL_MERGE) {
+        last.names.push(it.name);
+        if (String(it.value).length > String(last.value).length) last.value = it.value;
+        if (it.bg && !last.bg) { last.bg = it.bg; last.color = it.color; }
+        return;
+      }
+      merged.push({ ...it, names: [it.name], y0: it.y });
+    });
+    const half = LABEL_GAP / 2;
+    merged.forEach((m, i) => { m.y = Math.max(m.y0, i ? merged[i - 1].y + LABEL_GAP : half); });
+    for (let i = merged.length - 1; i >= 0; i -= 1) {
+      const cap = i === merged.length - 1 ? height - half : merged[i + 1].y - LABEL_GAP;
+      if (merged[i].y > cap) merged[i].y = cap;
+    }
+    merged.forEach((m) => { m.y = Math.max(half, m.y); m.text = `${m.names.join(" / ")} ${m.value}`.trim(); });
+    return merged;
+  }
+  if (typeof window !== "undefined") window.BamcpLabels = { layoutLabels };  // test bang node
+
+  const labelBoard = {
+    lists: {},
+    set(source, items) { this.lists[source] = items || []; },
+    clear() { this.lists = {}; },
+  };
+
+  function drawLabels(ctx, size) {
+    const all = Object.values(labelBoard.lists).flat().map((it) => ({ ...it, y: yOf(it.price) }));
+    ctx.save();
+    ctx.font = "600 10.5px system-ui, sans-serif";
+    ctx.textBaseline = "middle";
+    layoutLabels(all.filter((it) => it.side !== "left"), size.height).forEach((m) => {
+      const w = ctx.measureText(m.text).width + 8;
+      const x = Math.max(2, size.width - w - 4);
+      if (Math.abs(m.y - m.y0) > 2) {        // nhan bi doi cho: noi ve dung muc gia
+        ctx.strokeStyle = alpha(C.neutral, 0.6);
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(size.width - 1, m.y0); ctx.lineTo(x + w, m.y); ctx.stroke();
+      }
+      ctx.fillStyle = m.bg ? m.bg : alpha(C.surface.startsWith("#") ? C.surface : "#ffffff", 0.85);
+      ctx.fillRect(x, m.y - 7, w, 14);
+      ctx.fillStyle = m.bg ? (m.color || "#ffffff") : (m.color || C.tr);
+      ctx.fillText(m.text, x + 4, m.y);
+    });
+    ctx.font = "10px system-ui, sans-serif";
+    ctx.fillStyle = C.muted;
+    ctx.textBaseline = "bottom";
+    layoutLabels(all.filter((it) => it.side === "left"), size.height).forEach((m) => ctx.fillText(m.text, 4, m.y - 1));
+    ctx.restore();
+  }
+
   // Toa do x cua mot moc thoi gian, ke ca moc nam ngoai du lieu (ngoai suy theo khoang cach nen)
   function xOf(ms) {
     const d = overlay.data;
@@ -487,6 +565,33 @@
     ctx.fillText(text, left + 4, top + 8);
   }
 
+  // TM - #LIQ-WALLS - Nhan kich ban nam tron trong vung plot (qua dai thi cat vua chieu rong plot), khong de nhau:
+  // nhan sau trung vung voi nhan truoc thi doi xuong (het cho thi doi len)
+  let scnPaths = [];
+  function placeScenarioLabels(ctx, boxes, size) {
+    ctx.font = "600 11px system-ui, sans-serif";
+    const placed = [];
+    boxes.forEach((box) => {
+      let text = box.text;
+      const room = size.width - 8;
+      while (text.length > 4 && ctx.measureText(text).width + 8 > room) text = text.slice(0, -2) + "…";
+      const width = ctx.measureText(text).width + 8;
+      const left = Math.max(2, Math.min(box.anchor.x - 8 - width, size.width - width - 2));
+      let top = Math.max(2, Math.min(box.anchor.y - 21, size.height - 18));
+      const clash = () => placed.find((p) => left < p.left + p.width && p.left < left + width && Math.abs(p.top - top) < 18);
+      for (let guard = 0; clash() && guard < 20; guard += 1) {
+        const p = clash();
+        top = p.top + 18 <= size.height - 18 ? p.top + 18 : Math.max(2, p.top - 18);
+      }
+      placed.push({ left, top, width });
+      ctx.fillStyle = alpha(C.surface.startsWith("#") ? C.surface : "#ffffff", box.hover ? 0.95 : 0.82);
+      ctx.fillRect(left, top, width, 16);
+      ctx.fillStyle = box.color;
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, left + 4, top + 8);
+    });
+  }
+
   function drawArrow(ctx, from, to, color) {
     const angle = Math.atan2(to.y - from.y, to.x - from.x);
     const length = 10;
@@ -501,6 +606,10 @@
 
   function drawLines(ctx, size) {
     const d = overlay.data;
+    // TM - #LIQ-WALLS - moi lan ve ghi lai nhan cua minh vao bang chung (khong co du lieu thi rong)
+    const creekLabels = [];
+    labelBoard.set("creek", creekLabels);
+    labelBoard.set("keylv", []);
     if (!d) return;
     ctx.save();
     if (d.tr) {
@@ -536,7 +645,8 @@
           ctx.lineTo(size.width, ly);
           ctx.stroke();
           ctx.setLineDash([]);
-          textBox(ctx, `${name} ${num(price)}`, size.width, ly - 9, C.tr, size);
+          // TM - #LIQ-WALLS - nhan vao bang nhan chung (chong de voi POC / VAH / VAL va tuong)
+          creekLabels.push({ price: Number(price), name, value: num(price), color: C.tr, side: "right" });
         });
       }
     }
@@ -550,23 +660,18 @@
         textBox(ctx, letter(zone.code), Math.max(4, (xOf(zone.start) ?? 0) + 4), y + 9, zone.color, size);
       });
     }
-    ctx.font = "10px system-ui, sans-serif";
-    ctx.fillStyle = C.muted;
-    ctx.textBaseline = "bottom";
-    let lastLabelY = -100;
-    d.levels.map((level) => ({ label: level.label, y: yOf(level.price) }))
-      .filter((level) => level.y !== null && level.y >= 0 && level.y <= size.height)
-      .sort((a, b) => a.y - b.y)
-      .forEach((level) => {
-        if (level.y - lastLabelY < 12) return;
-        lastLabelY = level.y;
-        ctx.fillText(level.label, 4, level.y - 1);
-      });
+    // TM - #LIQ-WALLS - muc bias / HTF: cot nhan ben trai, doi cho thay vi bo nhan bi de
+    labelBoard.set("keylv", d.levels.map((level) => ({ price: level.price, name: level.label, value: "", side: "left" })));
+    // TM - #LIQ-WALLS - Nhan kich ban: Chinh (chi kich ban chinh) | Tat ca | An; re chuot vao duong thi hien nhan cua no.
+    // Nhan nam tron trong vung plot, khong de len nhau.
+    scnPaths = [];
+    const scnBoxes = [];
     d.scenarios.forEach((scenario) => {
       const points = scenario.points
         .map((p) => ({ x: xOf(p.t), y: yOf(p.price) }))
         .filter((p) => p.x !== null && p.y !== null);
       if (points.length < 2) return;
+      scnPaths.push({ code: scenario.code, points });
       ctx.strokeStyle = scenario.color;
       ctx.lineWidth = scenario.kind === "main" ? 2 : 1.5;
       ctx.setLineDash([2, 4]);
@@ -577,8 +682,10 @@
       ctx.setLineDash([]);
       const last = points[points.length - 1];
       drawArrow(ctx, points[points.length - 2], last, scenario.color);
-      textBox(ctx, scenario.label, last.x - 8 - Math.min(180, scenario.label.length * 6), last.y - 13, scenario.color, size);
+      const shown = S.hoverScn === scenario.code || S.scnLabels === "all" || (S.scnLabels === "main" && scenario.kind === "main");
+      if (shown) scnBoxes.push({ text: scenario.label, anchor: last, color: scenario.color, hover: S.hoverScn === scenario.code });
     });
+    placeScenarioLabels(ctx, scnBoxes, size);
     // TM - #DASH-LAYOUT - Vien dam 2 giay quanh vung setup vua chon (ke ca khi lop Vung setup dang tat)
     const flash = S.flash && d.zones.find((z) => z.code === S.flash);
     if (flash) {
@@ -787,7 +894,54 @@
     tickFormatter: (time, type) => (type <= 2 ? F_DM.format(time * 1000) : hm(time * 1000)),
     localization: { locale: "vi-VN", timeFormatter: (time) => full(time * 1000) },
     onChange: () => syncUrl(),
+    // TM - #LIQ-WALLS - bang nhan chung; preset dat che do nhan kich ban
+    labels: labelBoard,
+    setScnLabels: (mode) => setScnLabels(mode, false),
   }) : null;
+
+  // TM - #LIQ-WALLS - Lop nhan gan sau order flow nen ve sau cung (tren nen, tren bong bong, tren duong)
+  const labelLayer = {
+    paneViews() { return [labelView]; },
+    updateAllViews() {},
+    attached(args) { this.requestUpdate = args.requestUpdate; },
+    detached() { this.requestUpdate = null; },
+  };
+  const labelView = {
+    zOrder() { return "top"; },
+    renderer() { return { draw(target) { target.useMediaCoordinateSpace((scope) => drawLabels(scope.context, scope.mediaSize)); } }; },
+  };
+  candleSeries.attachPrimitive(labelLayer);
+  // full page mo bang preset= (khong co of=): nhan kich ban theo preset do
+  if (OF && FULL && params.get("preset") && params.get("of") === null && OF.scnLabels()) S.scnLabels = OF.scnLabels();
+
+  function setScnLabels(mode, byUser) {
+    if (!SCN_LABEL_MODES[mode]) return;
+    S.scnLabels = mode;
+    saveScnLabels();
+    const box = $("scnLabelSel");
+    if (box) box.value = mode;
+    if (byUser && OF) OF.markCustom();
+    overlay.refresh();
+  }
+
+  // Re chuot gan duong kich ban (<= 6px) thi hien nhan cua no
+  function segmentDistance(p, a, b) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const t = dx || dy ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy))) : 0;
+    return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+  }
+  chart.subscribeCrosshairMove((param) => {
+    let code = null;
+    if (param.point) {
+      const hit = scnPaths.find((path) => path.points.some((pt, i) => i > 0 && segmentDistance(param.point, path.points[i - 1], pt) <= 6));
+      code = hit ? hit.code : null;
+    }
+    if (code !== S.hoverScn) {
+      S.hoverScn = code;
+      overlay.refresh();
+    }
+  });
 
   function scenarioColor(scenario, setups) {
     const linked = setups.find((s) => scenario.setup_codes.includes(s.code));
@@ -821,7 +975,7 @@
       levels,
       // TM - #SCN-TOGGLE - Bat tat duong kich ban
       scenarios: !S.layers.scn ? [] : d.scenarios.filter((s) => s.points && s.points.length >= 2 && !S.hiddenScn.has(s.code)).map((s) => ({
-        kind: s.kind, label: s.label, points: s.points, color: scenarioColor(s, d.setups),
+        code: s.code, kind: s.kind, label: s.label, points: s.points, color: scenarioColor(s, d.setups),
       })),
     };
   }
@@ -1720,7 +1874,11 @@
   function renderLayerMenu() {
     $("layerList").replaceChildren(...LAYERS.map(([key, label]) => el("label", { class: "check" },
       el("input", { type: "checkbox", id: "layer-" + key, checked: S.layers[key], on: { change: (e) => setLayer(key, e.target.checked) } }),
-      " " + label)));
+      " " + label)),
+      // TM - #LIQ-WALLS - Nhan kich ban: Chinh | Tat ca | An
+      el("label", { class: "of-ctl scn-label-ctl" }, "Nhãn kịch bản",
+        el("select", { id: "scnLabelSel", "aria-label": "Nhãn kịch bản", on: { change: (e) => setScnLabels(e.target.value, true) } },
+          Object.entries(SCN_LABEL_MODES).map(([value, text]) => el("option", { value, selected: S.scnLabels === value }, text)))));
   }
 
   // Doi lop: ve lai chart (giu khung nhin), danh sach phu thuoc lop, va URL / link full page

@@ -34,7 +34,7 @@ Chi tiết ở [orderflow.md](orderflow.md#tool-mcp). Mọi tool trả `data_cov
 | Tool | Việc |
 |---|---|
 | `get_orderflow_summary` | Tóm tắt N phút: delta, CVD, bong bóng mỗi phía, imbalance sổ lệnh, top 3 tường mỗi phía |
-| `get_liquidity_walls` | Tường thanh khoản và trạng thái `ACTIVE` / `PULLED` / `CONSUMED` / `FADED` |
+| `get_liquidity_walls` | Tường thanh khoản và trạng thái `ACTIVE` / `PULLED` / `CONSUMED` / `FADED`. Có `from_time` thì đọc lịch sử đợt tường (gộp vùng theo `tf`, `max_per_side`, `statuses`), vd tường nào đã giữ / bị rút / bị ăn trong cả TR |
 | `get_cvd` | Chuỗi CVD kèm nhận xét phân kỳ |
 | `get_volume_profile` | POC, VAH, VAL, HVN, LVN |
 | `get_absorption_events` | Sự kiện hấp thụ và kết quả 15 phút sau |

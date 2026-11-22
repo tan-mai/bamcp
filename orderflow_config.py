@@ -37,7 +37,22 @@ SYMBOL_FIELDS: dict[str, tuple[type, float, float, Any]] = {
 BOOK_FIELDS = ("depth_range_pct", "snapshot_interval_sec", "wall_k", "absorption_min_qty")
 
 RETENTION_DEFAULTS = {"heatmap_days": 14, "footprint_5s_days": 30, "footprint_60s_days": 365,
-                      "big_trades_days": 180, "gaps_days": 365}
+                      "big_trades_days": 180, "gaps_days": 365,
+                      "walls_days": 90}  # TM - #LIQ-WALLS - Tường thanh khoản
+
+# TM - #LIQ-WALLS - Tường thanh khoản: wall tracker trong collector + mac dinh hien thi tren dashboard / API.
+# (kieu, min, max, mac dinh). Sua tren trang admin.
+WALLS_FIELDS: dict[str, tuple[type, float, float, Any]] = {
+    "min_store_persist_min": (float, 1, 240, 10),   # ung vien ton tai chung nay phut thi luu thanh dot tuong
+    "eval_interval_sec": (int, 2, 120, 10),         # chu ky ghi cap nhat dot ACTIVE va xet ket thuc
+    "gap_tolerance_sec": (int, 10, 1800, 90),       # lo du lieu ngan hon thi dot tuong noi tiep (had_gap)
+}
+WALLS_SCORE_FIELDS = {"ref_persist_min": (float, 1, 1440, 15)}
+WALLS_DISPLAY_FIELDS = {"max_per_side": (int, 0, 50, 3), "min_persist_min": (float, 0, 1440, 15),
+                        "max_distance_pct": (float, 0.1, 50, 3)}
+WALL_TFS = ("5m", "15m", "1h", "4h", "1d")
+# Mac dinh khi cap chua khai walls_cluster_by_tf (spec #LIQ-WALLS). config.yaml khai rieng tung cap theo bucket_size
+WALLS_CLUSTER_DEFAULT = {"5m": 1, "15m": 2, "1h": 4, "4h": 8, "1d": 16}
 
 # Binance doi duong dan WebSocket USDS-M futures tu 2026-04-23: depth o /public, aggTrade o /market.
 # Ket noi khong dinh tuyen (/ws, /stream tren host goc) khong con dung duoc.
@@ -116,6 +131,50 @@ def clean_symbol(raw: Any) -> dict[str, Any]:
         out[key] = _num(value, kind, low, high, f"{symbol}.{key}")
     if out["footprint_res_sec"] not in FOOTPRINT_RES:
         raise ConfigError(f"{symbol}.footprint_res_sec phai chia het 60 giay: {list(FOOTPRINT_RES)}")
+    # TM - #LIQ-WALLS - Tường thanh khoản
+    out["walls_cluster_by_tf"] = clean_cluster(raw.get("walls_cluster_by_tf"), symbol)
+    return out
+
+
+# TM - #LIQ-WALLS - Tường thanh khoản
+def clean_cluster(raw: Any, symbol: str) -> dict[str, int]:
+    """walls_cluster_by_tf: {khung: so bucket gop vung}. Nhan dict hoac chuoi "5m:1, 15m:2, 1h:5". Bo trong = mac dinh."""
+    if raw is None or raw == "":
+        return dict(WALLS_CLUSTER_DEFAULT)
+    if isinstance(raw, str):
+        pairs: dict[str, Any] = {}
+        for part in raw.replace(";", ",").split(","):
+            if not part.strip():
+                continue
+            if ":" not in part:
+                raise ConfigError(f"{symbol}.walls_cluster_by_tf: dung dang 5m:1, 15m:2, ... nhan duoc {part.strip()!r}")
+            key, value = part.split(":", 1)
+            pairs[key.strip()] = value.strip()
+        raw = pairs
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{symbol}.walls_cluster_by_tf phai la object {{khung: so bucket}}")
+    unknown = [k for k in raw if str(k) not in WALL_TFS]
+    if unknown:
+        raise ConfigError(f"{symbol}.walls_cluster_by_tf: khung khong ho tro {unknown}, chi {list(WALL_TFS)}")
+    out = dict(WALLS_CLUSTER_DEFAULT)
+    for key, value in raw.items():
+        out[str(key)] = _num(value, int, 0, 500, f"{symbol}.walls_cluster_by_tf.{key}")
+    return out
+
+
+def _fields(raw: Any, spec: dict[str, tuple[type, float, float, Any]], name: str) -> dict[str, Any]:
+    raw = raw if isinstance(raw, dict) else {}
+    return {key: _num(raw.get(key, default) if raw.get(key) not in (None, "") else default, kind, low, high,
+                      f"{name}.{key}") for key, (kind, low, high, default) in spec.items()}
+
+
+def clean_walls(raw: Any) -> dict[str, Any]:
+    if raw is not None and not isinstance(raw, dict):
+        raise ConfigError("walls phai la object")
+    raw = raw or {}
+    out = _fields(raw, WALLS_FIELDS, "walls")
+    out["score"] = _fields(raw.get("score"), WALLS_SCORE_FIELDS, "walls.score")
+    out["display_defaults"] = _fields(raw.get("display_defaults"), WALLS_DISPLAY_FIELDS, "walls.display_defaults")
     return out
 
 
@@ -151,7 +210,8 @@ def clean_editable(raw: Any) -> dict[str, Any]:
             raise ConfigError(f"{row['symbol']} bi khai hai lan")
         seen.add(row["symbol"])
         symbols.append(row)
-    return {"enabled": _bool(raw.get("enabled", True), "enabled"), "retention": retention, "symbols": symbols}
+    return {"enabled": _bool(raw.get("enabled", True), "enabled"), "retention": retention, "symbols": symbols,
+            "walls": clean_walls(raw.get("walls"))}  # TM - #LIQ-WALLS - Tường thanh khoản
 
 
 class OrderflowConfig:
@@ -224,14 +284,22 @@ class OrderflowConfig:
     def _build(self, raw: dict[str, Any], paths: dict[str, Path]) -> dict[str, Any]:
         block = copy.deepcopy(raw.get("orderflow") or {})
         seed = {"enabled": block.get("enabled", False), "retention": block.get("retention") or {},
-                "symbols": block.get("symbols") or []}
+                "symbols": block.get("symbols") or [],
+                "walls": block.get("walls") or {}}  # TM - #LIQ-WALLS - Tường thanh khoản
         source = "config.yaml"
         if paths["override"].exists():
             with paths["override"].open("r", encoding="utf-8-sig") as fh:
                 override = json.load(fh)
             if not isinstance(override, dict):
                 raise ConfigError(f"{paths['override']} khong phai JSON object")
-            seed.update({k: override[k] for k in ("enabled", "retention", "symbols") if k in override})
+            seed.update({k: override[k] for k in ("enabled", "retention", "symbols", "walls") if k in override})
+            # TM - #LIQ-WALLS - file admin luu truoc ticket chua co walls_cluster_by_tf: lay tu config.yaml
+            yaml_syms = {str(s.get("symbol") or "").upper(): s for s in (block.get("symbols") or []) if isinstance(s, dict)}
+            for item in seed["symbols"] if isinstance(seed["symbols"], list) else []:
+                if isinstance(item, dict) and "walls_cluster_by_tf" not in item:
+                    src = yaml_syms.get(str(item.get("symbol") or "").upper()) or {}
+                    if "walls_cluster_by_tf" in src:
+                        item["walls_cluster_by_tf"] = src["walls_cluster_by_tf"]
             source = str(paths["override"])
         editable = clean_editable(seed)
         endpoints = copy.deepcopy(ENDPOINTS_DEFAULT)

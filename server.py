@@ -71,6 +71,7 @@ import admin_orderflow
 import orderflow_config
 import orderflow_logic
 import orderflow_store
+import orderflow_walls  # TM - #LIQ-WALLS - Tường thanh khoản
 # TM - #BAMCP-PERF - Giam token va thoi gian cho quy trinh phan tich hang ngay
 import perf_logic
 import perf_store
@@ -8167,7 +8168,9 @@ def _of_status_view() -> dict[str, Any]:
     cfg = _of_cfg()
     store = _of_store()
     jobs = [{k: v for k, v in _of_job_state(j).items() if k not in ("result", "pid")} for j in store.jobs(10)]
-    return {"rows": [_of_info(s["symbol"]) for s in cfg["symbols"]], "stale_sec": int(cfg["tech"]["stale_sec"]),
+    # TM - #LIQ-WALLS - Tường thanh khoản: so dot ACTIVE moi phia + lan tracker ghi cuoi (chi trang admin)
+    return {"rows": [{**_of_info(s["symbol"]), "walls": store.wall_stats(s["symbol"])} for s in cfg["symbols"]],
+            "stale_sec": int(cfg["tech"]["stale_sec"]),
             "db_size_mb": round(store.size_bytes() / 1e6, 1) if store.exists() else None, "jobs": jobs}
 
 
@@ -8175,7 +8178,14 @@ def _of_admin_view() -> dict[str, Any]:
     cfg = _of_cfg()
     fields = [{"key": key, "min": low, "max": high, "default": default, "int": kind is int}
               for key, (kind, low, high, default) in orderflow_config.SYMBOL_FIELDS.items()]
-    return {"config": {"enabled": cfg["enabled"], "retention": cfg["retention"], "symbols": cfg["symbols"]},
+    # TM - #LIQ-WALLS - Tường thanh khoản: khoi walls va walls_cluster_by_tf sua duoc tren trang
+    walls_fields = {"main": orderflow_config.WALLS_FIELDS, "score": orderflow_config.WALLS_SCORE_FIELDS,
+                    "display_defaults": orderflow_config.WALLS_DISPLAY_FIELDS}
+    return {"config": {"enabled": cfg["enabled"], "retention": cfg["retention"], "symbols": cfg["symbols"],
+                       "walls": cfg["walls"]},
+            "walls_fields": {group: [{"key": k, "min": lo, "max": hi, "default": d, "int": kind is int}
+                                     for k, (kind, lo, hi, d) in spec.items()] for group, spec in walls_fields.items()},
+            "wall_tfs": list(orderflow_config.WALL_TFS), "rebuild_days": orderflow_walls.REBUILD_MAX_DAYS,
             "source": "config.yaml" if cfg["source"] == "config.yaml" else "admin", "db_path": str(cfg["paths"]["db"]),
             "config_file": str(cfg["paths"]["override"]), "config_error": OF_CONFIG.last_error or None,
             "fields": fields, "status": _of_status_view(), "max_days": cfg["tech"]["backfill_max_days"],
@@ -8193,6 +8203,12 @@ def _of_admin_action(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if action == "backfill":
             job = _of_start_backfill(str(payload.get("symbol") or ""), str(payload.get("from_date") or ""),
                                      str(payload.get("to_date") or ""))
+            return 200, {"ok": True, "job_id": job["id"], "symbol": job["symbol"], "from_date": job["from_date"],
+                         "to_date": job["to_date"], "note": job.get("note")}
+        # TM - #LIQ-WALLS - Tường thanh khoản: nut "Dung lai lich su tuong"
+        if action == "rebuild_walls":
+            job = _of_start_rebuild_walls(str(payload.get("symbol") or ""), str(payload.get("from_time") or ""),
+                                          str(payload.get("to_time") or ""))
             return 200, {"ok": True, "job_id": job["id"], "symbol": job["symbol"], "from_date": job["from_date"],
                          "to_date": job["to_date"], "note": job.get("note")}
         return 400, {"error": f"action khong ho tro: {action!r}"}
@@ -8551,7 +8567,7 @@ OF_DAY_MS = 86_400_000
 OF_MAX_RANGE_DAYS = 31            # bubbles / cvd / volume profile tren dashboard
 OF_MAX_POINTS = 5000              # so diem CVD toi da moi lan goi
 OF_BACKFILL_SCRIPT = Path(__file__).parent / "orderflow_backfill.py"
-OF_LAYERS_LIVE = ("heatmap", "bubbles", "cvd", "cob")
+OF_LAYERS_LIVE = ("heatmap", "bubbles", "cvd", "cob", "walls")  # TM - #LIQ-WALLS - them lop walls
 _OF_PROCS: dict[str, Any] = {}
 
 
@@ -8802,6 +8818,10 @@ async def http_of_status(request, session):
                             "symbols": await asyncio.to_thread(lambda: {n: _of_info(n) for n in names})}
     if symbol:
         body["symbol"] = body["symbols"].get(symbol) or await asyncio.to_thread(_of_info, _dash_symbol(request))
+        # TM - #LIQ-WALLS - he so tuong cua cap: heatmap che do "chi o >= nguong tuong" va o loc tuong tren dashboard
+        sym = OF_CONFIG.symbol(body["symbol"].get("symbol") or symbol)
+        if sym is not None:
+            body["symbol"] = {**body["symbol"], "wall_k": sym["wall_k"]}
     return _dash_json(body)
 
 
@@ -8931,10 +8951,69 @@ async def http_of_heatmap(request, session):
     return _of_response(request, out)
 
 
+# TM - #LIQ-WALLS - Tường thanh khoản: tham so loc chung cho API va SSE (SSE dung tien to w_)
+def _of_walls_params(query, prefix: str = "") -> dict[str, Any]:
+    def text(name: str) -> str:
+        return str(query.get(prefix + name) or "").strip()
+
+    def number(name: str, kind=float):
+        value = _of_float(query.get(prefix + name), name)
+        return None if value is None else kind(value)
+
+    tf = text("tf").lower() or "15m"
+    cluster = text("cluster")
+    statuses = text("statuses")
+    if tf not in orderflow_config.WALL_TFS:
+        raise ValueError(f"tf phai la mot trong {list(orderflow_config.WALL_TFS)}")
+    bad = [x for x in statuses.upper().split(",") if x.strip() and x.strip() not in orderflow_logic.WALL_STATUSES]
+    if bad:
+        raise ValueError(f"statuses khong hop le {bad}, chi {list(orderflow_logic.WALL_STATUSES)}")
+    return {"tf": tf, "cluster": int(cluster) if cluster.lstrip("-").isdigit() else None,
+            "min_ratio": number("min_ratio"), "min_persist_min": number("min_persist_min"),
+            "max_per_side": number("max_per_side", int),
+            "statuses": [s for s in statuses.split(",") if s.strip()] if statuses else None,
+            "max_distance_pct": number("max_distance_pct"), "price_min": number("price_min"),
+            "price_max": number("price_max")}
+
+
+def _of_walls_view(symbol: str, start: int, end: int, params: dict[str, Any]) -> dict[str, Any]:
+    """Body cua /api/orderflow/walls va lop walls cua SSE: vung tuong da gop, loc, xep hang + data_coverage tom tat."""
+    sym = _of_symbol(symbol)
+    store = _of_store()
+    mid = _of_mid(sym["symbol"])
+    out = orderflow_walls.query(store, sym, _of_cfg()["walls"], start=start, end=end, mid=mid, **params)
+    cov = _of_coverage(sym["symbol"], start, end, "book")
+    return {"symbol": sym["symbol"], "from": start, "to": end, "tf": out["tf"], "cluster_buckets": out["cluster_buckets"],
+            "mid": orderflow_logic.round_price(mid, sym["bucket_size"] / 100) if mid is not None else None,
+            "min_ratio": out["min_ratio"], "bucket_size": sym["bucket_size"],
+            "coverage": {k: cov[k] for k in ("has_gap", "gap_count", "data_from")},
+            "walls": out["walls"]}
+
+
+@_dash_route("/api/orderflow/walls")
+async def http_of_walls(request, session):
+    """Vung tuong thanh khoan trong [from, to] (epoch ms) da gop theo tf, loc, xep hang. Viewer goi duoc."""
+    query = request.query_params
+    if not str(query.get("symbol") or "").strip():
+        raise ValueError("thieu symbol")
+    if not query.get("from") or not query.get("to"):
+        raise ValueError("thieu from / to (epoch ms)")
+    symbol = _dash_symbol(request)
+    start, end = _of_query_range(query, max_days=float(_of_cfg()["retention"].get("walls_days", 90)))
+    out = await asyncio.to_thread(_of_walls_view, symbol, start, end, _of_walls_params(query))
+    return _of_response(request, out)
+
+
 def _of_stream_tick(symbol: str, layers: set[str], cur: dict[str, Any], res_ms: int, min_qty: float,
-                    cob_pct: float) -> dict[str, Any]:
+                    cob_pct: float, walls: dict[str, Any] | None = None) -> dict[str, Any]:
     store = _of_store()
     out: dict[str, Any] = {}
+    # TM - #LIQ-WALLS - Tường thanh khoản: day khi co dot moi / doi trang thai / tracker cap nhat dot ACTIVE (10 giay)
+    if "walls" in layers and walls is not None:
+        version = store.walls_version(symbol)
+        if version != cur.get("walls"):
+            cur["walls"] = version
+            out["walls"] = _of_walls_view(symbol, walls["from"], max(walls["to"], _of_now()), walls["params"])
     if layers & {"heatmap", "cob"}:
         rows = store.snapshots_after(symbol, cur["snap"], limit=30)
         if rows:
@@ -8984,11 +9063,19 @@ async def http_of_stream(request, session):
     once = query.get("once") in ("1", "true")
     token = request.cookies.get(DASH_COOKIE) or ""
     store = _of_store()
+    # TM - #LIQ-WALLS - Tường thanh khoản: lop walls nhan bo loc cua trinh duyet (w_from, w_to, w_tf, w_statuses...)
+    walls = None
+    if "walls" in layers:
+        now = _of_now()
+        walls = {"from": int(_of_float(query.get("w_from"), "w_from", now - OF_DAY_MS)),
+                 "to": int(_of_float(query.get("w_to"), "w_to", now)), "params": _of_walls_params(query, "w_")}
 
     def start_cursor() -> dict[str, Any]:
         last = store.snapshot_at(sym["symbol"])
         return {"snap": int(query.get("after_snap") or (last["ts"] if last else 0)),
-                "agg": int(query.get("after_agg") or store.max_first_agg_id(sym["symbol"]))}
+                "agg": int(query.get("after_agg") or store.max_first_agg_id(sym["symbol"])),
+                # TM - #LIQ-WALLS - trinh duyet da tai qua API: chi day khi bang doi tu luc mo stream
+                "walls": int(query.get("after_walls") or store.walls_version(sym["symbol"]))}
 
     cur = await asyncio.to_thread(start_cursor)
     interval = float(sym["snapshot_interval_sec"])
@@ -9005,7 +9092,8 @@ async def http_of_stream(request, session):
                     yield "event: end\ndata: {\"reason\":\"session\"}\n\n"
                     return
             try:
-                tick = await asyncio.to_thread(_of_stream_tick, sym["symbol"], layers, cur, res_ms, min_qty, cob_pct)
+                tick = await asyncio.to_thread(_of_stream_tick, sym["symbol"], layers, cur, res_ms, min_qty, cob_pct,
+                                               walls)
             except Exception as exc:  # noqa: BLE001 - loi doc DB: bao trinh duyet chuyen sang polling
                 yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
                 return
@@ -9126,7 +9214,10 @@ def get_orderflow_summary(symbol: str = "", lookback_min: int = 60) -> dict[str,
 
 @_tool_with_reasons()
 def get_liquidity_walls(symbol: str = "", range_pct: float = 0.03, min_persist_min: float = 15,
-                        include_inactive: bool = False, inactive_limit: int = 0) -> dict[str, Any]:
+                        include_inactive: bool = False, inactive_limit: int = 0,
+                        # TM - #LIQ-WALLS - Tường thanh khoản: doc lich su dot tuong
+                        from_time: str = "", to_time: str = "", tf: str = "", max_per_side: int = 0,
+                        statuses: str = "") -> dict[str, Any]:
     """Tuong thanh khoan trong so lenh: bucket co qty >= wall_k x median qty cac bucket cung phia trong range,
     ton tai lien tuc >= min_persist_min phut (cho phep dut 2 snapshot). Xet trong max(60, 3 x min_persist_min) phut gan nhat.
 
@@ -9135,16 +9226,69 @@ def get_liquidity_walls(symbol: str = "", range_pct: float = 0.03, min_persist_m
     include_inactive=false chi tra tuong ACTIVE. Chi co khi collector da chay du lau (khong backfill so lenh).
     TM - #BAMCP-PERF: inactive_limit = N > 0 (cung include_inactive=true): giu moi tuong ACTIVE, chi lay N tuong
     khong ACTIVE gan gia nhat, bo ban FADED trung price + side voi mot tuong ACTIVE. 0 = tat ca (nhu cu).
+    TM - #LIQ-WALLS: source = "live" (tinh tu snapshot gan nhat nhu tren) | "history" (doc bang liquidity_walls).
+      from_time / to_time: co gia tri thi doc LICH SU dot tuong do wall tracker ghi (dinh dang nhu get_cvd: gio VN
+        'YYYY-MM-DD HH:MM', ISO, epoch ms; to_time bo trong = bay gio): moi dot co [first_seen, ended_at] giao khoang.
+        Moi tuong them ended_at, price_at_end (gia mid luc ket thuc), touches (so lan gia cham <= 1 bucket),
+        traded_at_level (khop tai muc trong ca doi tuong), had_gap (co lo du lieu ngan), score
+        (= ratio_max x log2(1 + persisted_min / 15)), members (so dot goc khi gop vung).
+      tf: chon so bucket gop vung (walls_cluster_by_tf cua cap, vd BTC 15m = 2 bucket); bo trong = khong gop.
+      statuses: vd "ACTIVE,PULLED,CONSUMED"; bo trong = theo include_inactive (lich su: false = ACTIVE, PULLED,
+        CONSUMED; true = moi trang thai ke ca FADED, UNKNOWN).
+      max_per_side: so vung moi phia (0 = het); xep ACTIVE truoc theo score, roi cac trang thai khac.
+      Vi du: tuong da giu / bi rut / bi an trong ca TR: get_liquidity_walls(symbol, from_time=<since cua TR>, tf="15m",
+        max_per_side=5).
     """
     sym = _of_symbol(symbol)
-    out = _of_walls(sym["symbol"], float(range_pct), float(min_persist_min), bool(include_inactive))
+    # TM - #LIQ-WALLS - Tường thanh khoản
+    wanted = [s.strip().upper() for s in str(statuses or "").split(",") if s.strip()]
+    if str(from_time or "").strip() or str(to_time or "").strip():
+        return _of_walls_history(sym, from_time, to_time, tf=str(tf or "").strip().lower(), range_pct=float(range_pct),
+                                 min_persist_min=float(min_persist_min), max_per_side=int(max_per_side or 0),
+                                 statuses=wanted or (list(orderflow_logic.WALL_STATUSES) if include_inactive
+                                                     else list(orderflow_walls.DEFAULT_STATUSES)))
+    out = _of_walls(sym["symbol"], float(range_pct), float(min_persist_min),
+                    bool(include_inactive) or any(s != "ACTIVE" for s in wanted))
     size = sym["bucket_size"]
     # TM - #BAMCP-PERF - R5: so sanh price sau khi lam tron theo bucket, giong ban tra ve
     walls = perf_logic.walls_filter([_of_wall_view(w, size) for w in out["walls"]], int(inactive_limit or 0))
+    # TM - #LIQ-WALLS - loc trang thai / so tuong moi phia chi khi truyen; mac dinh nhu cu
+    if wanted:
+        walls = [w for w in walls if w["status"] in wanted]
+    if max_per_side:
+        walls = [w for side in ("BID", "ASK") for w in [x for x in walls if x["side"] == side][:int(max_per_side)]]
     return {**_of_head(sym["symbol"], out["start"], out["end"], "book"),
             "mid": orderflow_logic.round_price(out["mid"], size / 100), "snapshot_at": _of_iso(out["snap_ts"]),
             "wall_k": sym["wall_k"], "bucket_size": size, "count": len(walls), "walls": walls[:40],
-            "truncated": len(walls) > 40}
+            "truncated": len(walls) > 40, "source": "live"}
+
+
+# TM - #LIQ-WALLS - Tường thanh khoản
+def _of_mid(symbol: str) -> float | None:
+    row = _of_store().snapshot_at(symbol)
+    return float(row["mid"]) if row is not None else None
+
+
+def _of_walls_history(sym: dict[str, Any], from_time: str, to_time: str, *, tf: str, range_pct: float,
+                      min_persist_min: float, max_per_side: int, statuses: list[str]) -> dict[str, Any]:
+    """get_liquidity_walls(from_time=...): doc liquidity_walls, gop / xep hang nhu API /api/orderflow/walls."""
+    start, end = _of_time_range(from_time, to_time, 1440, OF_MAX_RANGE_DAYS)
+    cfg = _of_cfg()
+    mid = _of_mid(sym["symbol"])
+    out = orderflow_walls.query(_of_store(), sym, cfg["walls"], start=start, end=end, tf=tf, statuses=statuses,
+                                min_persist_min=min_persist_min, max_per_side=max_per_side,
+                                max_distance_pct=range_pct * 100, mid=mid)
+    walls = [{**w, "first_seen": _of_iso(w["first_seen"]), "ended_at": _of_iso(w["ended_at"])} for w in out["walls"]]
+    stats = _of_store().wall_stats(sym["symbol"])
+    return {**_of_head(sym["symbol"], start, end, "book"), "source": "history",
+            "mid": orderflow_logic.round_price(mid, sym["bucket_size"] / 100) if mid is not None else None,
+            "wall_k": sym["wall_k"], "bucket_size": sym["bucket_size"], "tf": out["tf"],
+            "cluster_buckets": out["cluster_buckets"], "statuses": out["statuses"], "matched": out["matched"],
+            "count": len(walls), "walls": walls[:40], "truncated": len(walls) > 40,
+            "tracker_updated_at": _of_iso(stats["updated_at"]) if stats["updated_at"] else None,
+            "note": ("chua co lich su tuong - collector chua chay ban co wall tracker, hoac chay rebuild_walls tren "
+                     "trang admin" if not stats["total"] else
+                     "dot tuong do wall tracker ghi (ton tai >= walls.min_store_persist_min phut), gop vung theo tf")}
 
 
 @_tool_with_reasons()
@@ -9285,7 +9429,9 @@ def _of_start_backfill(symbol: str, from_date: str, to_date: str) -> dict[str, A
     orderflow_backfill.validate_range(from_date, to_date, int(cfg["tech"]["backfill_max_days"]))
     store = _of_store()
     for job in store.jobs(50):
-        if job["symbol"] == sym["symbol"] and _of_job_state(job)["status"] in ("queued", "running"):
+        # TM - #LIQ-WALLS - job dung lai tuong khong chan backfill (va nguoc lai)
+        if (job["symbol"] == sym["symbol"] and job["kind"] == "backfill"
+                and _of_job_state(job)["status"] in ("queued", "running")):
             return {**job, "note": "dang co job backfill cua cap nay, tra lai job do"}
     job = store.create_job("backfill", sym["symbol"], from_date.strip(), to_date.strip())
     log_dir = cfg["paths"]["logs"]
@@ -9293,6 +9439,38 @@ def _of_start_backfill(symbol: str, from_date: str, to_date: str) -> dict[str, A
     with (log_dir / "backfill.log").open("ab") as log:
         proc = subprocess.Popen([sys.executable, str(OF_BACKFILL_SCRIPT), "--config", str(CONFIG_PATH), "--job", job["id"]],
                                 stdout=log, stderr=log, cwd=str(OF_BACKFILL_SCRIPT.parent),
+                                env={**os.environ, "BAMCP_DATA_ROOT": str(DATA_ROOT)})
+    _OF_PROCS[job["id"]] = proc
+    store.update_job(job["id"], pid=proc.pid, message="da khoi chay")
+    return {**job, "pid": proc.pid, "message": "da khoi chay"}
+
+
+# TM - #LIQ-WALLS - Tường thanh khoản: dung lai lich su dot tuong tu ob_snapshots + trade_footprint (process rieng)
+OF_WALLS_SCRIPT = Path(__file__).parent / "orderflow_walls.py"
+
+
+def _of_start_rebuild_walls(symbol: str, from_time: str, to_time: str) -> dict[str, Any]:
+    import subprocess
+    sym = _of_symbol(symbol)
+    start = _parse_moment(from_time) if from_time else None
+    end = _parse_moment(to_time, end=True) if to_time else _of_now()
+    if start is None or end is None:
+        raise ValueError("from_time / to_time phai la 'YYYY-MM-DD HH:MM' gio VN, ISO hoac epoch ms")
+    if end <= start:
+        raise ValueError("to_time phai sau from_time")
+    if end - start > orderflow_walls.REBUILD_MAX_DAYS * OF_DAY_MS:
+        raise ValueError(f"toi da {orderflow_walls.REBUILD_MAX_DAYS} ngay moi lan")
+    store = _of_store()
+    for job in store.jobs(50):
+        if (job["symbol"] == sym["symbol"] and job["kind"] == "rebuild_walls"
+                and _of_job_state(job)["status"] in ("queued", "running")):
+            return {**job, "note": "dang co job dung lai tuong cua cap nay, tra lai job do"}
+    job = store.create_job("rebuild_walls", sym["symbol"], _of_iso(start), _of_iso(end))
+    log_dir = _of_cfg()["paths"]["logs"]
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with (log_dir / "rebuild_walls.log").open("ab") as log:
+        proc = subprocess.Popen([sys.executable, str(OF_WALLS_SCRIPT), "--config", str(CONFIG_PATH), "--job", job["id"]],
+                                stdout=log, stderr=log, cwd=str(OF_WALLS_SCRIPT.parent),
                                 env={**os.environ, "BAMCP_DATA_ROOT": str(DATA_ROOT)})
     _OF_PROCS[job["id"]] = proc
     store.update_job(job["id"], pid=proc.pid, message="da khoi chay")

@@ -387,7 +387,18 @@ orderflow:
   db_path: "orderflow.db"            # file SQLite rieng, khong tranh khoa voi DB kline
   tmp_dir: "orderflow/tmp"           # zip aggTrades cua backfill, xu ly xong thi xoa
   log_dir: "orderflow/logs"          # collector.log, rotate 10 MB x 3
-  retention: { heatmap_days: 14, footprint_5s_days: 30, footprint_60s_days: 365, big_trades_days: 180, gaps_days: 365 }
+  retention: { heatmap_days: 14, footprint_5s_days: 30, footprint_60s_days: 365, big_trades_days: 180, gaps_days: 365,
+               walls_days: 90 }               # TM - #LIQ-WALLS - lich su dot tuong
+  # TM - #LIQ-WALLS - Tường thanh khoản: wall tracker trong collector (dung lai dieu kien tuong cua get_liquidity_walls)
+  walls:
+    min_store_persist_min: 10        # ung vien ton tai chung nay phut thi luu thanh dot tuong (hien thi loc 15')
+    eval_interval_sec: 10            # chu ky ghi cap nhat dot ACTIVE va xet PULLED / CONSUMED / FADED
+    gap_tolerance_sec: 90            # lo du lieu (reconnect / resync) ngan hon thi dot noi tiep, had_gap = 1
+    score: { ref_persist_min: 15 }   # score = ratio_max x log2(1 + persisted_min / ref)
+    display_defaults: { max_per_side: 3, min_persist_min: 15, max_distance_pct: 3 }
+  # walls_cluster_by_tf: gop tuong cach nhau <= N bucket thanh mot vung tren khung do. Chon theo do rong bucket so voi
+  # gia: BTC $10 / ~74k va XAU 0.5 / ~3.9k cung ~0.013% nen dung chung bo so; ETH $1 / ~1.9k ~0.053% (gap 4 lan) nen
+  # bo so nho hon de vung co cung do rong tuong doi.
   symbols:
     - symbol: BTCUSDT
       market: futures                # futures | spot
@@ -400,6 +411,7 @@ orderflow:
       bubble_merge_ms: 200
       wall_k: 5                      # tuong = qty >= k x median qty cac bucket trong range
       absorption_min_qty: 50
+      walls_cluster_by_tf: { 5m: 1, 15m: 2, 1h: 5, 4h: 10, 1d: 20 }    # TM - #LIQ-WALLS
     - symbol: ETHUSDT
       market: futures
       enabled: true
@@ -411,6 +423,7 @@ orderflow:
       bubble_merge_ms: 200
       wall_k: 5
       absorption_min_qty: 1000
+      walls_cluster_by_tf: { 5m: 1, 15m: 1, 1h: 1, 4h: 2, 1d: 5 }      # TM - #LIQ-WALLS
     # XAUUSDT perp: tick 0.01, gia ~3,900. Do 2026-11-12: 683k aggTrade/ngay, p99 mot lenh ~4.8 oz.
     - symbol: XAUUSDT
       market: futures
@@ -423,6 +436,7 @@ orderflow:
       bubble_merge_ms: 200
       wall_k: 5
       absorption_min_qty: 100
+      walls_cluster_by_tf: { 5m: 1, 15m: 2, 1h: 5, 4h: 10, 1d: 20 }    # TM - #LIQ-WALLS
 
 # TM - #BAMCP-PERF - Giam token va thoi gian cho quy trinh phan tich hang ngay.
 # Chi anh huong lop tool MCP; API HTTP cua dashboard khong doi. Sua xong thi restart.

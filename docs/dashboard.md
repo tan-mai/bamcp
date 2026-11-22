@@ -32,14 +32,14 @@ Deep link, cũng là dạng `dashboard_url` mà tool và tin push trả về: `/
 | `keylv` | Mức giá của bias và swing W/D | bật |
 | `failed` | Event Wyckoff `failed` | tắt |
 
-Cũng trong menu **Lớp** có nhóm **Order Flow** (heatmap thanh khoản, bong bóng, CVD, volume profile, COB). Xem [orderflow.md](orderflow.md#trên-dashboard).
+Cũng trong menu **Lớp** có dropdown **Nhãn kịch bản** (`Chính | Tất cả | Ẩn`, mặc định Chính; kịch bản khác hiện nhãn khi rê chuột vào đường của nó) và nhóm **Order Flow** (tường thanh khoản, heatmap, bong bóng, CVD, volume profile, COB) kèm thanh preset `Gọn | Order flow | Bookmap đầy đủ | Tuỳ chỉnh` ngay trên chart. Xem [orderflow.md](orderflow.md#trên-dashboard) và [tường thanh khoản](orderflow.md#tường-thanh-khoản).
 
 **Full page ở tab riêng.** `/setup-dashboard/full?symbol=BTCUSDT&date=2026-11-13&tr_id=<id>&layers=tr,phase,event,zone,levels,trades`
 
 - Nút "⤢ Mở full page" là link `target="_blank"`, mang theo cặp, ngày, TR, lớp, khung, chế độ và revision đang xem. Chuột giữa hay Ctrl+click mở tab nền. Mở được nhiều tab cùng lúc, mỗi tab một cặp, tự làm mới độc lập.
 - Thiếu tham số thì lấy như trang chính: cặp mặc định, hôm nay, TR khoá, lớp theo trình duyệt. Có `layers=` thì chỉ các lớp ghi trong đó bật.
 - Chart chiếm `100vw × (100vh − 40px)`. Thanh mảnh trên cùng gồm cặp, ô chọn TR, khung, pha + nhánh, xác suất TL/PP, giờ cập nhật, Làm mới, panel Setup, Reset zoom, Lớp, Toàn màn hình. Panel nổi bên phải (ẩn mặc định) liệt kê setup và sự kiện Wyckoff.
-- Phím tắt: `F` toàn màn hình, `R` làm mới, `S` panel setup, `0` reset zoom, `Esc` đóng panel / menu / thoát toàn màn hình.
+- Phím tắt: `F` toàn màn hình, `R` làm mới, `S` panel setup, `0` reset zoom, `Esc` đóng panel / menu / thoát toàn màn hình. Lớp order flow: `W` tường, `H` heatmap, `B` bong bóng, `C` CVD, `V` volume profile, `O` COB.
 - Đổi cặp, TR, khung hay lớp thì URL cập nhật (`history.replaceState`) để copy hay bookmark đúng trạng thái.
 - Dùng chung phiên với trang chính. Chưa đăng nhập thì chuyển về form login với `next` là URL đầy đủ, đăng nhập xong quay lại đúng URL đó. Tài khoản viewer mở được, trang không có thao tác ghi.
 

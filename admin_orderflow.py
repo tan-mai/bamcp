@@ -24,6 +24,7 @@ CSS = """
   .bar i { display:block; height:100%; background:var(--accent); }
   #staleBox:empty { display:none; }
   .ret { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:0 14px; }
+  .of-table input.cl { min-width:170px; font-family:var(--mono); }
 """
 
 PAGE = """<div class="page-head">
@@ -42,8 +43,9 @@ __CONFIG_ERROR__
   <div id="staleBox" class="warn"></div>
   <div class="scroll"><table>
     <thead><tr><th>Cặp</th><th>Kết nối</th><th>Event cuối</th><th>Snapshot cuối</th><th>Mức giá trong sổ</th>
-      <th>Resync hôm nay</th><th>Lệnh khớp từ</th><th>Sổ lệnh từ</th><th>Lỗi gần nhất</th></tr></thead>
-    <tbody id="stRows"><tr><td colspan="9" class="small">Đang tải…</td></tr></tbody>
+      <th>Resync hôm nay</th><th>Lệnh khớp từ</th><th>Sổ lệnh từ</th>
+      <th>Tường ACTIVE<small>bid / ask</small></th><th>Tracker ghi cuối</th><th>Lỗi gần nhất</th></tr></thead>
+    <tbody id="stRows"><tr><td colspan="11" class="small">Đang tải…</td></tr></tbody>
   </table></div>
 </div>
 
@@ -62,7 +64,8 @@ __CONFIG_ERROR__
       <th>big_trade_min_qty<small>base asset</small></th>
       <th>bubble_merge_ms</th>
       <th>wall_k<small>× median</small></th>
-      <th>absorption_min_qty</th><th></th></tr></thead>
+      <th>absorption_min_qty</th>
+      <th>walls_cluster_by_tf<small>gộp N bucket theo khung</small></th><th></th></tr></thead>
     <tbody id="symRows"></tbody>
   </table></div>
   <div class="actions"><button type="button" id="addRow">+ Thêm cặp</button></div>
@@ -70,7 +73,26 @@ __CONFIG_ERROR__
   <div class="ret" id="retBox"></div>
   <p class="hint">Job dọn dữ liệu chạy 00:10 UTC hằng ngày trong collector. Footprint res nhỏ hết hạn được gộp sang
     res 60s trước khi xoá. Sau khi xoá chạy <code>PRAGMA incremental_vacuum</code>.</p>
+  <h3>Tường thanh khoản</h3>
+  <p class="hint">Wall tracker chạy trong collector, dùng lại điều kiện tường của <code>get_liquidity_walls</code>
+    (qty ≥ wall_k × median, đứt tối đa 2 snapshot). Ứng viên tồn tại ≥ <code>min_store_persist_min</code> phút được lưu
+    thành đợt tường; dashboard và API lọc tiếp theo các mặc định hiển thị bên dưới.</p>
+  <div class="ret" id="wallBox"></div>
   <div class="actions"><button type="button" class="primary" id="saveCfg">Lưu cấu hình</button></div>
+</div>
+
+<div class="card">
+  <h2>Dựng lại lịch sử tường</h2>
+  <p class="hint">Chạy wall tracker offline trên snapshot sổ lệnh và footprint đã lưu (heatmap giữ __HEATMAP_DAYS__ ngày),
+    xoá rồi ghi lại các đợt tường có <code>first_seen</code> trong khoảng. Chạy lại không nhân đôi. Đợt collector đang
+    theo dõi không bị ghi đè. Giờ VN, tối đa __REBUILD_DAYS__ ngày mỗi lần.</p>
+  <div class="row">
+    <div><label for="rwSym">Cặp</label><select id="rwSym"></select></div>
+    <div><label for="rwFrom">Từ (giờ VN)</label><input type="datetime-local" id="rwFrom"></div>
+    <div><label for="rwTo">Đến (giờ VN)</label><input type="datetime-local" id="rwTo"></div>
+    <div class="end"><button type="button" class="primary w100" id="rwRun">Dựng lại lịch sử tường</button></div>
+  </div>
+  <p class="hint">Tiến độ hiện ở bảng job bên dưới.</p>
 </div>
 
 <div class="card">
@@ -85,7 +107,7 @@ __CONFIG_ERROR__
     <div class="end"><button type="button" class="primary w100" id="bfRun">Chạy backfill</button></div>
   </div>
   <div class="scroll" style="margin-top:14px"><table>
-    <thead><tr><th>Tạo lúc</th><th>Cặp</th><th>Khoảng</th><th>Trạng thái</th><th>Tiến độ</th><th>Ghi chú</th></tr></thead>
+    <thead><tr><th>Tạo lúc</th><th>Loại</th><th>Cặp</th><th>Khoảng</th><th>Trạng thái</th><th>Tiến độ</th><th>Ghi chú</th></tr></thead>
     <tbody id="jobRows"></tbody>
   </table></div>
 </div>
@@ -140,6 +162,11 @@ function symRow(s) {
     tr.append(node("td", {}, node("input", {type: "number", step: "any", min: String(f.min), max: String(f.max),
       value: s[f.key] === undefined || s[f.key] === null ? (f.default ?? "") : String(s[f.key]), "data-k": f.key})));
   });
+  // TM - #LIQ-WALLS - walls_cluster_by_tf dang chuoi "5m:1, 15m:2, ..." (server kiem tra)
+  const cl = s.walls_cluster_by_tf || {};
+  tr.append(node("td", {}, node("input", {type: "text", class: "cl", "data-k": "walls_cluster_by_tf",
+    value: Object.keys(cl).length ? VIEW.wall_tfs.map((tf) => tf + ":" + (cl[tf] ?? "")).join(", ") : "",
+    placeholder: "5m:1, 15m:2, 1h:4, 4h:8, 1d:16"})));
   const del = node("button", {type: "button", class: "danger", textContent: "Xoá"});
   del.addEventListener("click", () => { if (confirm("Xoá cặp " + (s.symbol || "mới") + " khỏi order flow? Dữ liệu đã lưu vẫn giữ.")) tr.remove(); });
   tr.append(node("td", {class: "act"}, del));
@@ -158,7 +185,13 @@ function readConfig() {
   });
   const retention = {};
   $("retBox").querySelectorAll("input").forEach((el) => { retention[el.dataset.k] = el.value.trim(); });
-  return {enabled: $("ofEnabled").checked, retention, symbols};
+  // TM - #LIQ-WALLS - Tường thanh khoản
+  const walls = {score: {}, display_defaults: {}};
+  $("wallBox").querySelectorAll("input").forEach((el) => {
+    const group = el.dataset.g;
+    if (group === "main") walls[el.dataset.k] = el.value.trim(); else walls[group][el.dataset.k] = el.value.trim();
+  });
+  return {enabled: $("ofEnabled").checked, retention, symbols, walls};
 }
 
 function renderConfig(cfg) {
@@ -168,6 +201,17 @@ function renderConfig(cfg) {
     node("div", {}, node("label", {textContent: k, htmlFor: "ret_" + k}),
       node("input", {type: "number", min: "1", max: "3650", step: "1", id: "ret_" + k, value: String(v), "data-k": k}))));
   $("bfSym").replaceChildren(...cfg.symbols.map((s) => node("option", {value: s.symbol, textContent: s.symbol})));
+  // TM - #LIQ-WALLS - Tường thanh khoản
+  $("rwSym").replaceChildren(...cfg.symbols.map((s) => node("option", {value: s.symbol, textContent: s.symbol})));
+  const walls = cfg.walls || {};
+  const label = {main: "", score: "score.", display_defaults: "hiển thị."};
+  $("wallBox").replaceChildren(...Object.entries(VIEW.walls_fields).flatMap(([group, fields]) => fields.map((f) => {
+    const value = group === "main" ? walls[f.key] : (walls[group] || {})[f.key];
+    const id = "wall_" + group + "_" + f.key;
+    return node("div", {}, node("label", {textContent: label[group] + f.key, htmlFor: id}),
+      node("input", {type: "number", step: f.int ? "1" : "any", min: String(f.min), max: String(f.max), id,
+        value: String(value ?? f.default), "data-g": group, "data-k": f.key}));
+  })));
 }
 
 $("addRow").addEventListener("click", () => {
@@ -207,19 +251,24 @@ function renderStatus(st) {
       node("td", {class: "num", textContent: String(r.resyncs_today || 0)}),
       node("td", {class: "small", textContent: when(r.trades_from)}),
       node("td", {class: "small", textContent: when(r.book_from)}),
+      // TM - #LIQ-WALLS - Tường thanh khoản
+      node("td", {class: "num", textContent: r.walls ? r.walls.active_bid + " / " + r.walls.active_ask : "—"}),
+      node("td", {class: "small"}, when(r.walls && r.walls.updated_at),
+        node("div", {class: "small", textContent: ago(r.walls && r.walls.updated_at)})),
       node("td", {class: "small", textContent: r.last_error || ""}));
-  }) : [node("tr", {}, node("td", {colSpan: 9, class: "small", textContent: "Chưa khai cặp nào."}))]));
+  }) : [node("tr", {}, node("td", {colSpan: 11, class: "small", textContent: "Chưa khai cặp nào."}))]));
   $("staleBox").textContent = stale.length ? "Không có event quá " + st.stale_sec + " giây: " + stale.join(", ")
     + ". Kiểm tra service bamcp-orderflow (systemctl status bamcp-orderflow / docker compose logs bamcp-orderflow)." : "";
   $("jobRows").replaceChildren(...(st.jobs.length ? st.jobs.map((j) => node("tr", {},
     node("td", {class: "small", textContent: when(j.created_at)}),
+    node("td", {class: "small", textContent: j.kind === "rebuild_walls" ? "Dựng lại tường" : "Backfill"}),
     node("td", {class: "sym", textContent: j.symbol}),
     node("td", {class: "small", textContent: j.from_date + " → " + j.to_date}),
     node("td", {}, node("span", {class: "pill " + ({done: "ok", failed: "err", running: "warn"}[j.status] || ""), textContent: j.status})),
     node("td", {}, node("div", {class: "bar"}, node("i", {style: "width:" + Math.round((j.progress || 0) * 100) + "%"})),
       node("div", {class: "small", textContent: Math.round((j.progress || 0) * 100) + "%"})),
     node("td", {class: "small", textContent: j.message || ""})))
-    : [node("tr", {}, node("td", {colSpan: 6, class: "small", textContent: "Chưa chạy backfill nào."}))]));
+    : [node("tr", {}, node("td", {colSpan: 7, class: "small", textContent: "Chưa chạy job nào."}))]));
 }
 
 async function refreshStatus() {
@@ -233,6 +282,17 @@ $("bfRun").addEventListener("click", async (e) => {
   const data = await act(body, e.target);
   if (!data) return;
   say((data.note ? data.note + ": " : "Đã khởi chạy backfill ") + data.symbol + " " + data.from_date + " → " + data.to_date, true);
+  refreshStatus();
+});
+
+// TM - #LIQ-WALLS - Tường thanh khoản: dung lai lich su tuong (process rieng, tien do o bang job)
+$("rwRun").addEventListener("click", async (e) => {
+  const value = (id) => $(id).value ? $(id).value.replace("T", " ") : "";
+  const body = {action: "rebuild_walls", symbol: $("rwSym").value, from_time: value("rwFrom"), to_time: value("rwTo")};
+  if (!body.symbol || !body.from_time) { say("Chọn cặp và mốc bắt đầu", false); return; }
+  const data = await act(body, e.target);
+  if (!data) return;
+  say((data.note ? data.note + ": " : "Đã khởi chạy dựng lại lịch sử tường ") + data.symbol, true);
   refreshStatus();
 });
 
@@ -267,8 +327,12 @@ def render(view: dict[str, Any], *, action_path: str, admin_path: str, setup_req
         "__SOURCE__": "trang này" if view.get("source") != "config.yaml" else "config.yaml",
         "__STALE__": html.escape(str((view.get("status") or {}).get("stale_sec", 60))),
         "__MAX_DAYS__": html.escape(str(view.get("max_days", 90))),
+        # TM - #LIQ-WALLS - Tường thanh khoản
+        "__HEATMAP_DAYS__": html.escape(str(((view.get("config") or {}).get("retention") or {}).get("heatmap_days", 14))),
+        "__REBUILD_DAYS__": html.escape(str(view.get("rebuild_days", 15))),
         "__ACTION_PATH__": _js(action_path),
-        "__VIEW_JSON__": _js({k: view.get(k) for k in ("config", "status", "fields", "today_utc", "tz")}),
+        "__VIEW_JSON__": _js({k: view.get(k) for k in ("config", "status", "fields", "today_utc", "tz",
+                                                         "walls_fields", "wall_tfs")}),  # TM - #LIQ-WALLS
     }
     page = PAGE
     for needle, value in replacements.items():

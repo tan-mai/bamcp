@@ -56,6 +56,8 @@ COPY tr_logic.py ./
 COPY off_plan_logic.py off_plan_store.py off_plan_watcher.py ./
 # TM - #BOOKMAP - Order flow Bookmap: collector chay container rieng cung image (service bamcp-orderflow)
 COPY orderflow_config.py orderflow_store.py orderflow_logic.py orderflow_collector.py orderflow_backfill.py admin_orderflow.py ./
+# TM - #LIQ-WALLS - Tường thanh khoản: wall tracker / rebuild_walls / truy van vung tuong
+COPY orderflow_walls.py ./
 # TM - #BAMCP-PERF - JSON gon, goi phan tich, do dac tool_metrics; perf_compare chay trong container
 # (docker compose exec bamcp python scripts/perf_compare.py), giong probe.py
 COPY perf_logic.py perf_store.py ./

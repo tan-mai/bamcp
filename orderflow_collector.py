@@ -32,6 +32,7 @@ from websockets.asyncio.client import connect as ws_connect
 import orderflow_config
 import orderflow_logic as logic
 import orderflow_store
+import orderflow_walls  # TM - #LIQ-WALLS - Tường thanh khoản: wall tracker
 
 LOG = logging.getLogger("bamcp.orderflow")
 UTC = timezone.utc
@@ -115,6 +116,11 @@ class SymbolState:
         # Gap depth dang mo (trong DB); True luc khoi dong de snapshot dau tien dong gap con sot tu lan chay truoc
         self.depth_gap_open = True
         self.aggs: list[logic.SnapshotAgg] = []      # snapshot gop san 10s / 60s / 300s cho heatmap khoang dai
+        # TM - #LIQ-WALLS - Tường thanh khoản: tracker loi thi tat rieng no, collector van ghi heatmap / bong bong
+        self.tracker: logic.WallTracker | None = None
+        self.tracker_key: tuple | None = None
+        self.walls_due = 0.0
+        self.walls_unsaved: dict[str, dict[str, Any]] = {}
 
     def streams(self) -> tuple[str, str]:
         low = self.symbol.lower()
@@ -252,6 +258,11 @@ class Collector:
             for state in self.states.values():
                 state.pending_big.extend(g for g in state.bubbles.flush() if g["qty"] >= state.cfg["big_trade_min_qty"])
             self.flush_all()
+            # TM - #LIQ-WALLS - dot dang cho xep trang thai thi xep bang du lieu da co; dot ACTIVE giu nguyen de lan
+            # chay sau noi tiep (hoac dong UNKNOWN neu dung qua gap_tolerance)
+            for state in self.states.values():
+                if state.tracker is not None:
+                    self.save_walls(state, state.tracker.close_all())
             self.write_status(final=True)
             await self.http.aclose()
             self.db.close()
@@ -289,6 +300,7 @@ class Collector:
             else:
                 state.cfg = new                    # tham so moi co hieu luc tu snapshot ke tiep
                 state.bubbles.merge_ms = new["bubble_merge_ms"]
+                self.sync_tracker(state)           # TM - #LIQ-WALLS - Tường thanh khoản
         saved = {r["symbol"]: r for r in self.store.status()}
         for symbol, scfg in wanted.items():
             if symbol not in self.states:
@@ -302,6 +314,7 @@ class Collector:
                 if last and now_ms() - last > 3000 * scfg["snapshot_interval_sec"]:
                     self.store.open_gap(symbol, "depth", last, "collector dung")
                 state.consumer = asyncio.create_task(self.trade_consumer(state), name=f"trades-{symbol}")
+                self.sync_tracker(state)           # TM - #LIQ-WALLS - Tường thanh khoản
                 LOG.info("%s: bat dau theo doi (%s, bucket %s, last_agg_id %s)", symbol, state.market,
                          scfg["bucket_size"], state.last_agg_id)
         for market in orderflow_config.MARKETS:
@@ -323,6 +336,8 @@ class Collector:
                 await state.consumer
         state.pending_big.extend(g for g in state.bubbles.flush() if g["qty"] >= state.cfg["big_trade_min_qty"])
         self.flush_state(state)
+        if state.tracker is not None:          # TM - #LIQ-WALLS - tat cap: dot dang mo ket thuc UNKNOWN
+            self.save_walls(state, state.tracker.stop())
         self.store.close_gaps(symbol, "depth", now_ms())
         with self.db:
             orderflow_store.OrderflowStore.upsert_status(self.db, symbol, {"connected": 0, "book_synced": 0,
@@ -484,6 +499,69 @@ class Collector:
             if self.store.close_gaps(state.symbol, "depth", ts):
                 LOG.info("%s: so lenh dong bo lai, dong gap", state.symbol)
             state.depth_gap_open = False
+        self.track_walls(state, snap, mono)    # TM - #LIQ-WALLS - Tường thanh khoản
+
+    # ------------------------------------------------------------ tuong thanh khoan
+    # TM - #LIQ-WALLS - Tường thanh khoản
+
+    def sync_tracker(self, state: SymbolState) -> None:
+        """Tao tracker cho cap moi (dong dot ACTIVE cu qua gap_tolerance thanh UNKNOWN, noi tiep dot con moi), cap
+        nhat tham so khi config doi. Doi bucket_size / footprint_res_sec thi dong het dot dang mo roi tao lai."""
+        walls = self.cfg["walls"]
+        cfg = state.cfg
+        key = (cfg["bucket_size"], cfg["footprint_res_sec"])
+        try:
+            if state.tracker is not None and state.tracker_key == key:
+                tracker = state.tracker
+                tracker.wall_k, tracker.range_pct = float(cfg["wall_k"]), float(cfg["depth_range_pct"])
+                tracker.min_store_ms = float(walls["min_store_persist_min"]) * 60_000
+                tracker.gap_tolerance_ms = int(walls["gap_tolerance_sec"]) * 1000
+                return
+            if state.tracker is not None:
+                self.save_walls(state, state.tracker.stop())
+            tracker = orderflow_walls.make_tracker(cfg, walls)
+            tolerance = int(walls["gap_tolerance_sec"]) * 1000
+            with self.db:
+                closed = orderflow_store.OrderflowStore.close_stale_walls(self.db, state.symbol, now_ms() - tolerance)
+            resumed = 0
+            for row in self.store.active_walls(state.symbol):
+                if abs(float(row["bucket_size"]) - float(cfg["bucket_size"])) <= 1e-12:
+                    tracker.resume(row)
+                    resumed += 1
+            state.tracker, state.tracker_key = tracker, key
+            if closed or resumed:
+                LOG.info("%s: tuong - dong %d dot cu (UNKNOWN), noi tiep %d dot", state.symbol, closed, resumed)
+        except Exception as exc:  # noqa: BLE001 - tracker la phan phu
+            LOG.exception("%s: khoi tao wall tracker loi", state.symbol)
+            state.tracker = None
+            state.last_error = f"walls: {exc}"[:300]
+
+    def track_walls(self, state: SymbolState, snap: dict[str, Any], mono: float) -> None:
+        if state.tracker is None:
+            return
+        try:
+            state.tracker.on_snapshot(snap)
+        except Exception as exc:  # noqa: BLE001 - loi tracker khong duoc lam hong heatmap / bong bong
+            LOG.exception("%s: wall tracker loi, tat tracker cua cap nay toi lan doi config", state.symbol)
+            state.tracker, state.tracker_key = None, None
+            state.last_error = f"walls: {exc}"[:300]
+            return
+        if mono >= state.walls_due:
+            state.walls_due = mono + float(self.cfg["walls"]["eval_interval_sec"])
+            self.save_walls(state)
+
+    def save_walls(self, state: SymbolState, rows: list[dict[str, Any]] | None = None) -> None:
+        """Ghi cac dot moi / doi trang thai / cap nhat; ghi loi thi giu lai lan sau ghi tiep."""
+        try:
+            for row in (rows if rows is not None else (state.tracker.take_changes() if state.tracker else [])):
+                state.walls_unsaved[row["id"]] = row
+            if state.walls_unsaved:
+                with self.db:
+                    orderflow_store.OrderflowStore.upsert_walls(self.db, state.walls_unsaved.values())
+                state.walls_unsaved = {}
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("%s: ghi dot tuong loi, giu lai lan sau - %s", state.symbol, exc)
+            state.last_error = f"walls db: {exc}"[:300]
 
     # ------------------------------------------------------------ lenh khop
 
@@ -574,6 +652,12 @@ class Collector:
     def flush_state(self, state: SymbolState) -> None:
         for res, rows in state.fp.drain().items():
             state.pending_fp.setdefault(res, []).extend(rows)
+            # TM - #LIQ-WALLS - Tường thanh khoản: khop tai muc tuong (cung do phan giai rebuild doc tu DB)
+            if state.tracker is not None and res == state.cfg["footprint_res_sec"]:
+                try:
+                    state.tracker.on_footprint(rows)
+                except Exception:  # noqa: BLE001
+                    LOG.exception("%s: wall tracker loi khi nhan footprint", state.symbol)
         if not (state.pending_fp or state.pending_big or state.dirty):
             return
         try:

@@ -8,6 +8,7 @@ Lenh khop: (agg_id, ts, price, qty, is_buyer_maker); is_buyer_maker = True la BA
 from __future__ import annotations
 
 import math
+import uuid  # TM - #LIQ-WALLS - id dot tuong tat dinh
 from collections import defaultdict
 from typing import Any, Iterable, Iterator
 
@@ -498,6 +499,52 @@ def _traded(fp_by_bucket: dict[int, list[tuple[int, float, float]]], j: int, t0:
     return total
 
 
+# TM - #LIQ-WALLS - Tường thanh khoản: dieu kien tuong va quy tac ket thuc tach ra dung chung cho detect_walls (theo
+# cua so, get_liquidity_walls) va WallTracker (tang dan, collector + rebuild_walls). Khong co thuat toan thu hai.
+WALL_RULES: dict[str, float] = {"max_missing": 2, "pull_window_ms": 30_000, "pull_drop": 0.7, "near_pct": 0.003,
+                                "pull_traded_max": 0.3, "consumed_traded_min": 0.5}
+
+
+def wall_median(qty: Any, in_range: Any) -> float | None:
+    """Median qty > 0 cua cac bucket cung phia trong range o MOT snapshot; duoi 3 muc thi khong xet tuong."""
+    np = _np()
+    vals = qty[in_range & (qty > 0)]
+    return float(np.median(vals)) if vals.size >= 3 else None
+
+
+def wall_end_status(*, price: float, side: str, q_before: float, t_last: int,
+                    after: list[tuple[int, float, float]], traded: Any,
+                    pull_window_ms: float = 30_000, pull_drop: float = 0.7, near_pct: float = 0.003,
+                    pull_traded_max: float = 0.3, consumed_traded_min: float = 0.5) -> dict[str, Any]:
+    """Trang thai khi tuong ngung thoa dieu kien (snapshot cuoi thoa = t_last). after = (ts, qty tai bucket, mid) cua
+    cac snapshot SAU t_last theo thu tu (it nhat mot). traded(t0, t1) = khoi luong khop vao bucket o phia an tuong.
+    PULLED: giam >= pull_drop trong pull_window khi gia cach <= near_pct ma khop < pull_traded_max luong giam.
+    CONSUMED: khop >= consumed_traded_min luong giam. Con lai FADED."""
+    win = [x for x in after if t_last < x[0] <= t_last + pull_window_ms]
+    q_fast = min(x[1] for x in win) if win else q_before
+    fast = q_before > 0 and (q_before - q_fast) >= pull_drop * q_before
+    t_end = int(win[-1][0]) if win else int(after[0][0])
+    if not fast:
+        later = [x for x in after if t_last < x[0] <= t_last + 5 * pull_window_ms]
+        q_after = min(x[1] for x in later) if later else q_before
+        t_end = int(later[-1][0]) if later else t_end
+    else:
+        q_after = q_fast
+    decrease = max(0.0, q_before - q_after)
+    done = traded(t_last, t_end)
+    mid_after = float((win[0] if win else after[0])[2])
+    near = abs(mid_after - price) / price <= near_pct
+    if decrease > 0 and done >= consumed_traded_min * decrease:
+        status = "CONSUMED"
+    elif fast and near and done < pull_traded_max * decrease:
+        status = "PULLED"
+    else:
+        status = "FADED"
+    return {"status": status, "ended_at": int(t_last), "qty_before_drop": round(q_before, 6),
+            "qty_after_drop": round(q_after, 6), "traded_at_level": round(done, 6), "mid_after": mid_after,
+            "t_end": t_end}
+
+
 def detect_walls(snaps: list[dict[str, Any]], fp_rows: Iterable[tuple[int, float, float, float]], *,
                  bucket_size: float, wall_k: float, min_persist_min: float, range_pct: float,
                  include_inactive: bool = False, res_ms: int = 5000, max_missing: int = 2,
@@ -522,9 +569,10 @@ def detect_walls(snaps: list[dict[str, Any]], fp_rows: Iterable[tuple[int, float
     for side, M in (("BID", B), ("ASK", A)):
         thr = np.full(T, np.inf)
         for t in range(T):
-            vals = M[t][in_range[t] & (M[t] > 0)]
-            if vals.size >= 3:
-                thr[t] = wall_k * float(np.median(vals))
+            # TM - #LIQ-WALLS - Tường thanh khoản: cung ham dieu kien voi WallTracker
+            med = wall_median(M[t], in_range[t])
+            if med is not None:
+                thr[t] = wall_k * med
         mask = (M >= thr[:, None]) & in_range & (M > 0)
         for j in np.nonzero(mask.any(axis=0))[0]:
             for i0, i1 in _runs(np.nonzero(mask[:, j])[0], max_missing):
@@ -535,29 +583,17 @@ def detect_walls(snaps: list[dict[str, Any]], fp_rows: Iterable[tuple[int, float
                 active = i1 >= T - 1 - max_missing
                 status, detail = "ACTIVE", {}
                 if not active:
-                    q_before = float(M[max(i0, i1 - 2): i1 + 1, j].mean())
-                    win = np.nonzero((ts > ts[i1]) & (ts <= ts[i1] + pull_window_ms))[0]
-                    q_fast = float(M[win, j].min()) if win.size else q_before
-                    fast = q_before > 0 and (q_before - q_fast) >= pull_drop * q_before
-                    t_end = int(ts[win[-1]]) if win.size else int(ts[min(T - 1, i1 + 1)])
-                    if not fast:
-                        later = np.nonzero((ts > ts[i1]) & (ts <= ts[i1] + 5 * pull_window_ms))[0]
-                        q_after = float(M[later, j].min()) if later.size else q_before
-                        t_end = int(ts[later[-1]]) if later.size else t_end
-                    else:
-                        q_after = q_fast
-                    decrease = max(0.0, q_before - q_after)
-                    traded = _traded(fp, int(j), int(ts[i1]), t_end, side, res_ms)
-                    drop_i = int(win[0]) if win.size else min(T - 1, i1 + 1)
-                    near = abs(float(mid[drop_i]) - price) / price <= near_pct
-                    if decrease > 0 and traded >= consumed_traded_min * decrease:
-                        status = "CONSUMED"
-                    elif fast and near and traded < pull_traded_max * decrease:
-                        status = "PULLED"
-                    else:
-                        status = "FADED"
-                    detail = {"ended_at": int(ts[i1]), "qty_before_drop": round(q_before, 6),
-                              "qty_after_drop": round(q_after, 6), "traded_at_level": round(traded, 6)}
+                    # TM - #LIQ-WALLS - Tường thanh khoản: quy tac ket thuc dung chung voi WallTracker
+                    stop = max(int(np.searchsorted(ts, ts[i1] + 5 * pull_window_ms, side="right")), i1 + 2)
+                    end = wall_end_status(
+                        price=price, side=side, q_before=float(M[max(i0, i1 - 2): i1 + 1, j].mean()),
+                        t_last=int(ts[i1]),
+                        after=[(int(ts[k]), float(M[k, j]), float(mid[k])) for k in range(i1 + 1, min(T, stop))],
+                        traded=lambda t0, t1, j=j, side=side: _traded(fp, int(j), t0, t1, side, res_ms),
+                        pull_window_ms=pull_window_ms, pull_drop=pull_drop, near_pct=near_pct,
+                        pull_traded_max=pull_traded_max, consumed_traded_min=consumed_traded_min)
+                    status = end["status"]
+                    detail = {k: end[k] for k in ("ended_at", "qty_before_drop", "qty_after_drop", "traded_at_level")}
                     if not include_inactive:
                         continue
                 if abs(price - last_mid) / last_mid > range_pct:
@@ -568,6 +604,391 @@ def detect_walls(snaps: list[dict[str, Any]], fp_rows: Iterable[tuple[int, float
                             "distance_pct": round((price - last_mid) / last_mid * 100, 3), "status": status, **detail})
     order = {"ACTIVE": 0, "PULLED": 1, "CONSUMED": 2, "FADED": 3}
     out.sort(key=lambda w: (order[w["status"]], -w["qty_avg"]))
+    return out
+
+
+# ---------------------------------------------------------------- dot tuong: theo doi tang dan + gop vung
+# TM - #LIQ-WALLS - Tường thanh khoản
+
+WALL_ID_NS = uuid.UUID("6f1d3c52-8a47-4c1e-9b0a-1c2d3e4f5a6b")
+WALL_STATUSES = ("ACTIVE", "PULLED", "CONSUMED", "FADED", "UNKNOWN")
+
+
+def wall_id(symbol: str, side: str, bucket: int, first_seen: int) -> str:
+    """GUID tat dinh: tracker live va rebuild_walls tinh ra cung id cho cung mot dot tuong, nen ghi de len nhau
+    thay vi nhan doi, va rebuild chay lai bao nhieu lan so dong van vay."""
+    return str(uuid.uuid5(WALL_ID_NS, f"{symbol}|{side}|{int(bucket)}|{int(first_seen)}"))
+
+
+class _Wall:
+    __slots__ = ("id", "side", "j", "price", "first_seen", "last_seen", "misses", "miss_q", "tail", "qty_first",
+                 "qty_max", "qty_max_ts", "qty_last", "qty_sum", "qty_n", "ratio_max", "median_ref", "traded",
+                 "touches", "near", "had_gap", "stored", "after", "end", "dirty", "pfp")
+
+    def __init__(self, side: str, j: int, price: float, ts: int, qty: float, median: float):
+        self.id: str | None = None
+        self.side, self.j, self.price = side, j, price
+        self.first_seen = self.last_seen = ts
+        self.misses, self.miss_q, self.tail = 0, [], [qty]
+        self.qty_first = self.qty_max = self.qty_last = qty
+        self.qty_max_ts = ts
+        self.qty_sum, self.qty_n = qty, 1
+        self.ratio_max, self.median_ref = qty / median, median
+        self.traded, self.touches, self.near, self.had_gap = 0.0, 0, False, False
+        self.stored, self.after, self.end, self.dirty = False, [], None, True
+        self.pfp: list[tuple[int, float]] = []     # footprint nhan trong luc cho xep trang thai
+
+
+class WallTracker:
+    """Theo doi tung dot tuong theo tung snapshot so lenh da gom bucket. Collector live va rebuild_walls (offline tren
+    ob_snapshots + trade_footprint) dung CHUNG lop nay, nen cung du lieu thi ra cung ket qua.
+
+    Dieu kien tuong (wall_median) va quy tac ket thuc (wall_end_status) la cua detect_walls. Mot bucket thoa dieu kien
+    la ung vien, cho dut toi da max_missing snapshot. Ung vien ton tai >= min_store_min phut thanh dot tuong (dong
+    ACTIVE). Het thoa dieu kien thi doi du snapshot sau do (cua so rut / an) va footprint roi moi xep PULLED / CONSUMED /
+    FADED. Lo trong chuoi snapshot (mat ket noi, resync, restart) <= gap_tolerance_ms: dot tuong noi tiep, had_gap = 1;
+    dai hon: dot dang mo ket thuc UNKNOWN tai dau lo. Thoi gian epoch ms UTC.
+    """
+
+    def __init__(self, symbol: str, *, bucket_size: float, wall_k: float, range_pct: float,
+                 min_store_min: float = 10.0, gap_tolerance_ms: int = 90_000, interval_ms: int = 2000,
+                 res_ms: int = 5000, fp_lag_ms: int = 5000, rules: dict[str, float] | None = None):
+        self.symbol = symbol
+        self.size, self.wall_k, self.range_pct = float(bucket_size), float(wall_k), float(range_pct)
+        self.min_store_ms = float(min_store_min) * 60_000
+        self.gap_tolerance_ms = int(gap_tolerance_ms)
+        # Lo lon hon 3 chu ky snapshot (khong phai tre vong lap) moi tinh la gap
+        self.interval_ms = max(1, int(interval_ms))
+        self.hole_ms = max(3 * self.interval_ms, 6000)
+        self.res_ms, self.fp_lag_ms = int(res_ms), int(fp_lag_ms)
+        self.rules = {**WALL_RULES, **(rules or {})}
+        self.walls: dict[tuple[str, int], _Wall] = {}
+        self.pending: list[_Wall] = []
+        self.fp: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
+        self.last_ts: int | None = None
+        self.last_mid: float | None = None
+        self.changed: dict[str, dict[str, Any]] = {}
+
+    # ------------------------------------------------------------ dau vao
+    def on_footprint(self, rows: Iterable[tuple]) -> None:
+        """(ts o footprint, price_bucket, buy_vol, sell_vol, ...): dong moi drain cua collector hoac dong DB."""
+        for row in rows:
+            ts, pb, buy, sell = int(row[0]), float(row[1]), float(row[2]), float(row[3])
+            j = bucket_index(pb, self.size)
+            self.fp[j].append((ts, buy, sell))
+            for side in ("BID", "ASK"):
+                wall = self.walls.get((side, j))
+                if wall is not None and ts + self.res_ms > wall.first_seen:
+                    wall.traded += sell if side == "BID" else buy
+                    wall.dirty = True
+            for wall in self.pending:
+                if wall.j == j:
+                    wall.pfp.append((ts, sell if wall.side == "BID" else buy))
+
+    def _traded(self, j: int, t0: int, t1: int, side: str) -> float:
+        return _traded({j: self.fp.get(j, [])}, j, t0, t1, side, self.res_ms)
+
+    def on_snapshot(self, snap: dict[str, Any]) -> None:
+        np = _np()
+        ts, mid = int(snap["ts"]), float(snap["mid"])
+        if abs(float(snap["bucket_size"]) - self.size) > EPS * max(1.0, self.size):
+            return
+        if self.last_ts is not None and ts - self.last_ts > self.gap_tolerance_ms:
+            self._break(self.last_ts)
+        elif self.last_ts is not None and ts - self.last_ts > self.hole_ms:
+            for wall in self.walls.values():
+                wall.had_gap = wall.dirty = True
+        b0 = bucket_index(float(snap["base_price"]), self.size)
+        n = int(snap["n_buckets"])
+        prices = (np.arange(n) + b0) * self.size
+        in_range = np.abs(prices - mid) <= self.range_pct * mid
+        mid_j = bucket_index(mid, self.size)
+        seen: set[tuple[str, int]] = set()
+        for side, raw in (("BID", snap["bids"]), ("ASK", snap["asks"])):
+            qty = np.asarray(raw, dtype=np.float64)
+            med = wall_median(qty, in_range)
+            if med is not None:
+                hits = np.nonzero((qty >= self.wall_k * med) & in_range & (qty > 0))[0]
+                for i in hits:
+                    j = b0 + int(i)
+                    key = (side, j)
+                    seen.add(key)
+                    q = float(qty[i])
+                    wall = self.walls.get(key)
+                    if wall is None:
+                        wall = self.walls[key] = _Wall(side, j, float(prices[i]), ts, q, med)
+                        self._backfill_traded(wall)
+                    else:
+                        wall.qty_sum += sum(x[1] for x in wall.miss_q) + q
+                        wall.qty_n += len(wall.miss_q) + 1
+                        wall.tail = (wall.tail + [x[1] for x in wall.miss_q] + [q])[-3:]
+                        wall.misses, wall.miss_q, wall.last_seen = 0, [], ts
+                        if q > wall.qty_max:
+                            wall.qty_max, wall.qty_max_ts = q, ts
+                        if q / med > wall.ratio_max:
+                            wall.ratio_max, wall.median_ref = q / med, med
+                    wall.qty_last = q
+                    wall.dirty = True
+            for key, wall in list(self.walls.items()):
+                if key[0] != side or key in seen:
+                    continue
+                q = float(qty[wall.j - b0]) if 0 <= wall.j - b0 < n else 0.0
+                wall.qty_last = q
+                wall.misses += 1
+                if wall.misses > self.rules["max_missing"]:
+                    del self.walls[key]
+                    if wall.stored:
+                        # Giong detect_walls: moi snapshot SAU lan thoa cuoi (ke ca cac lan dut) la mau sau ket thuc
+                        wall.after = wall.miss_q + [(ts, q, mid)]
+                        self.pending.append(wall)
+                else:
+                    wall.miss_q.append((ts, q, mid))
+            for wall in self.pending:
+                if wall.side == side and wall.after[-1][0] != ts:
+                    wall.after.append((ts, float(qty[wall.j - b0]) if 0 <= wall.j - b0 < n else 0.0, mid))
+        for wall in self.walls.values():
+            near = abs(mid_j - wall.j) <= 1
+            if near and not wall.near:
+                wall.touches += 1
+            wall.near = near
+            if not wall.stored and wall.last_seen - wall.first_seen >= self.min_store_ms - EPS:
+                wall.stored = True
+                wall.id = wall_id(self.symbol, wall.side, wall.j, wall.first_seen)
+        self.last_ts, self.last_mid = ts, mid
+        self._settle(ts)
+        self._prune_fp(ts)
+
+    def _backfill_traded(self, wall: _Wall) -> None:
+        """Ung vien moi: cong phan footprint da nhan cua o chua first_seen (live: o dang chay da drain mot phan)."""
+        for ts, buy, sell in self.fp.get(wall.j, ()):
+            if ts + self.res_ms > wall.first_seen:
+                wall.traded += sell if wall.side == "BID" else buy
+
+    # ------------------------------------------------------------ ket thuc dot
+    def _settle(self, now: int) -> None:
+        """Dot da het thoa dieu kien: du cua so sau (va footprint toi t_end da du) thi xep trang thai."""
+        keep = []
+        pw = self.rules["pull_window_ms"]
+        for wall in self.pending:
+            after = wall.after
+            span = after[-1][0] - wall.last_seen
+            if span <= pw or (span <= 5 * pw and not self._fast(wall)):
+                keep.append(wall)
+                continue
+            end = self._end_status(wall)
+            if now < end["t_end"] + self.res_ms + self.fp_lag_ms:
+                keep.append(wall)
+                continue
+            self._finish(wall, end)
+        self.pending = keep
+
+    def _fast(self, wall: _Wall) -> bool:
+        pw = self.rules["pull_window_ms"]
+        q_before = self._q_before(wall)
+        win = [q for t, q, _ in wall.after if t <= wall.last_seen + pw]
+        return bool(win) and q_before > 0 and (q_before - min(win)) >= self.rules["pull_drop"] * q_before
+
+    @staticmethod
+    def _q_before(wall: _Wall) -> float:
+        np = _np()
+        return float(np.asarray(wall.tail, dtype=np.float64).mean())
+
+    def _end_status(self, wall: _Wall) -> dict[str, Any]:
+        r = self.rules
+        return wall_end_status(
+            price=wall.price, side=wall.side, q_before=self._q_before(wall), t_last=wall.last_seen, after=wall.after,
+            traded=lambda t0, t1: self._traded(wall.j, t0, t1, wall.side), pull_window_ms=r["pull_window_ms"],
+            pull_drop=r["pull_drop"], near_pct=r["near_pct"], pull_traded_max=r["pull_traded_max"],
+            consumed_traded_min=r["consumed_traded_min"])
+
+    def _finish(self, wall: _Wall, end: dict[str, Any] | None) -> None:
+        if end is None:
+            wall.end = {"status": "UNKNOWN", "ended_at": wall.last_seen, "qty_before_drop": None,
+                        "qty_after_drop": None, "price_at_end": self.last_mid}
+        else:
+            wall.end = {"status": end["status"], "ended_at": end["ended_at"], "qty_before_drop": end["qty_before_drop"],
+                        "qty_after_drop": end["qty_after_drop"], "price_at_end": end["mid_after"]}
+            # Khop tai muc trong ca doi tuong: luc dung + toi het cua so ket thuc
+            wall.traded += sum(v for t, v in wall.pfp if t <= end["t_end"])
+        wall.dirty = True
+        self.changed[wall.id] = self._row(wall)
+
+    def _break(self, gap_start: int) -> None:
+        """Lo dai hon gap_tolerance: dot dang mo ket thuc UNKNOWN tai dau lo; dot dang cho xep trang thai thi xep
+        bang phan du lieu da co (khong co snapshot nao sau thi UNKNOWN)."""
+        for wall in self.pending:
+            self._finish(wall, self._end_status(wall) if wall.after else None)
+        self.pending = []
+        for wall in self.walls.values():
+            if wall.stored:
+                wall.last_seen = min(wall.last_seen, gap_start)
+                wall.end = {"status": "UNKNOWN", "ended_at": gap_start, "qty_before_drop": None, "qty_after_drop": None,
+                            "price_at_end": self.last_mid}
+                self.changed[wall.id] = self._row(wall)
+        self.walls = {}
+
+    def _prune_fp(self, now: int) -> None:
+        if now % 60_000 > 2500:          # moi phut mot lan la du
+            return
+        horizon = now - 15 * 60_000
+        for j in list(self.fp):
+            rows = [r for r in self.fp[j] if r[0] >= horizon]
+            if rows:
+                self.fp[j] = rows
+            else:
+                del self.fp[j]
+
+    # ------------------------------------------------------------ dau ra
+    def _row(self, wall: _Wall) -> dict[str, Any]:
+        end = wall.end or {}
+        return {"id": wall.id, "symbol": self.symbol, "side": wall.side, "price": wall.price, "bucket": wall.j,
+                "bucket_size": self.size, "first_seen": wall.first_seen, "last_seen": wall.last_seen,
+                "ended_at": end.get("ended_at"), "status": end.get("status", "ACTIVE"),
+                "qty_first": round(wall.qty_first, 6), "qty_max": round(wall.qty_max, 6), "qty_max_ts": wall.qty_max_ts,
+                "qty_last": round(wall.qty_last, 6), "qty_avg": round(wall.qty_sum / wall.qty_n, 6),
+                "ratio_max": round(wall.ratio_max, 4), "median_ref": round(wall.median_ref, 6),
+                "traded_at_level": round(wall.traded, 6), "touches": wall.touches,
+                "qty_before_drop": end.get("qty_before_drop"), "qty_after_drop": end.get("qty_after_drop"),
+                "price_at_end": end.get("price_at_end"), "had_gap": int(wall.had_gap)}
+
+    def take_changes(self) -> list[dict[str, Any]]:
+        """Dong can ghi tu lan goi truoc: dot moi / da ket thuc, va dot ACTIVE co thay doi (cap nhat dinh ky)."""
+        for wall in self.walls.values():
+            if wall.stored and wall.dirty:
+                self.changed[wall.id] = self._row(wall)
+            wall.dirty = False
+        out, self.changed = list(self.changed.values()), {}
+        return out
+
+    def close_all(self) -> list[dict[str, Any]]:
+        """Het du lieu (cuoi khoang rebuild, collector dung): xep dot dang cho bang du lieu da co. Dot ACTIVE giu
+        nguyen - collector khoi dong lai noi tiep (hoac dong UNKNOWN neu da qua gap_tolerance)."""
+        for wall in self.pending:
+            self._finish(wall, self._end_status(wall))
+        self.pending = []
+        return self.take_changes()
+
+    def stop(self) -> list[dict[str, Any]]:
+        """Ngung theo doi (tat cap, doi bucket_size): moi dot dang mo / dang cho ket thuc tai snapshot cuoi."""
+        if self.last_ts is not None:
+            self._break(self.last_ts)
+        return self.take_changes()
+
+    def resume(self, row: dict[str, Any]) -> None:
+        """Collector khoi dong lai trong gap_tolerance: noi tiep dot ACTIVE da luu (had_gap = 1)."""
+        j = int(row.get("bucket") if row.get("bucket") is not None else bucket_index(float(row["price"]), self.size))
+        wall = _Wall(row["side"], j, float(row["price"]), int(row["first_seen"]), float(row["qty_last"] or 0),
+                     float(row["median_ref"] or 1.0))
+        wall.id, wall.stored, wall.had_gap = row["id"], True, True
+        wall.last_seen = int(row["last_seen"])
+        wall.qty_first, wall.qty_max = float(row["qty_first"] or 0), float(row["qty_max"] or 0)
+        wall.qty_max_ts = int(row["qty_max_ts"] or row["first_seen"])
+        n = max(1, round((wall.last_seen - wall.first_seen) / self.interval_ms) + 1)
+        wall.qty_sum, wall.qty_n = float(row["qty_avg"] or 0) * n, n
+        wall.ratio_max = float(row["ratio_max"] or 0)
+        wall.traded, wall.touches = float(row["traded_at_level"] or 0), int(row["touches"] or 0)
+        self.walls[(wall.side, j)] = wall
+        self.last_ts = max(self.last_ts or 0, wall.last_seen)
+
+    def active_counts(self) -> dict[str, int]:
+        out = {"BID": 0, "ASK": 0}
+        for wall in self.walls.values():
+            if wall.stored:
+                out[wall.side] += 1
+        return out
+
+
+def wall_score(ratio_max: float, persisted_min: float, ref_persist_min: float = 15.0) -> float:
+    """Diem xep hang: ratio_max x log2(1 + persisted_min / ref). Tuong lon va ben len dau."""
+    return float(ratio_max or 0) * math.log2(1 + max(0.0, persisted_min) / max(1e-9, ref_persist_min))
+
+
+def _concurrent_max(members: list[dict[str, Any]], key: str, now: int) -> float:
+    """Tong lon nhat cua `key` qua cac thanh phan cung ton tai tai mot thoi diem (theo thoi gian chong nhau)."""
+    points = sorted({int(m["first_seen"]) for m in members})
+    best = 0.0
+    for t in points:
+        total = sum(float(m.get(key) or 0) for m in members
+                    if int(m["first_seen"]) <= t <= int(m.get("ended_at") or now))
+        best = max(best, total)
+    return best
+
+
+def cluster_walls(walls: list[dict[str, Any]], *, cluster_buckets: int, now: int,
+                  ref_persist_min: float = 15.0) -> list[dict[str, Any]]:
+    """Gop dot tuong CUNG PHIA thanh vung khi gia cach nhau <= cluster_buckets x bucket_size va thoi gian chong nhau.
+    cluster_buckets <= 0: moi dot la mot vung. Vung: price_low / price_high, price = trung binh co trong so qty_avg,
+    qty_max / qty_avg / qty_last = tong cac thanh phan cung ton tai, first_seen som nhat, ended_at muon nhat (null neu
+    con thanh phan ACTIVE), status cua thanh phan qty_max lon nhat, members = so dot goc."""
+    out: list[dict[str, Any]] = []
+    for side in ("BID", "ASK"):
+        rows = sorted((w for w in walls if w["side"] == side), key=lambda w: (float(w["price"]), int(w["first_seen"])))
+        parent = list(range(len(rows)))
+
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        if cluster_buckets > 0:
+            for a in range(len(rows)):
+                wa = rows[a]
+                reach = cluster_buckets * float(wa["bucket_size"]) + EPS
+                a0, a1 = int(wa["first_seen"]), int(wa.get("ended_at") or now)
+                for b in range(a + 1, len(rows)):
+                    wb = rows[b]
+                    if float(wb["price"]) - float(wa["price"]) > reach:
+                        break
+                    if int(wb["first_seen"]) <= a1 and a0 <= int(wb.get("ended_at") or now):
+                        parent[find(b)] = find(a)
+        groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for i, row in enumerate(rows):
+            groups[find(i)].append(row)
+        for members in groups.values():
+            top = max(members, key=lambda m: (float(m["qty_max"] or 0), -int(m["first_seen"])))
+            weights = [float(m["qty_avg"] or 0) for m in members]
+            total = sum(weights)
+            price = (sum(float(m["price"]) * w for m, w in zip(members, weights)) / total if total > 0
+                     else float(top["price"]))
+            alive = any(m["status"] == "ACTIVE" for m in members)
+            first = min(int(m["first_seen"]) for m in members)
+            ended = None if alive else max(int(m.get("ended_at") or m["last_seen"]) for m in members)
+            persisted = ((ended if ended is not None else now) - first) / 60_000
+            ratio = max(float(m["ratio_max"] or 0) for m in members)
+            out.append({
+                "id": top["id"], "side": side, "price": price,
+                "price_low": min(float(m["price"]) for m in members), "price_high": max(float(m["price"]) for m in members),
+                "bucket_size": float(top["bucket_size"]), "first_seen": first, "last_seen": max(int(m["last_seen"]) for m in members),
+                "ended_at": ended, "status": top["status"],
+                "qty_max": _concurrent_max(members, "qty_max", now), "qty_avg": _concurrent_max(members, "qty_avg", now),
+                "qty_last": sum(float(m["qty_last"] or 0) for m in members if m["status"] == "ACTIVE") if alive
+                else float(top["qty_last"] or 0),
+                "ratio_max": ratio, "persisted_min": round(persisted, 1),
+                "traded_at_level": sum(float(m["traded_at_level"] or 0) for m in members),
+                "touches": max(int(m["touches"] or 0) for m in members), "had_gap": any(m["had_gap"] for m in members),
+                "members": len(members), "price_at_end": top.get("price_at_end"),
+                "score": round(wall_score(ratio, persisted, ref_persist_min), 2)})
+    return out
+
+
+def rank_walls(zones: list[dict[str, Any]], *, mid: float | None, max_per_side: int = 0,
+               max_distance_pct: float | None = None) -> list[dict[str, Any]]:
+    """ACTIVE (trong max_distance_pct quanh gia hien tai) truoc, theo score giam dan, cung diem thi gan gia hon truoc;
+    sau do cac trang thai con lai theo score. Moi phia lay max_per_side vung (0 = het)."""
+    out: list[dict[str, Any]] = []
+    for side in ("BID", "ASK"):
+        rows = []
+        for zone in zones:
+            if zone["side"] != side:
+                continue
+            dist = round((zone["price"] - mid) / mid * 100, 3) if mid else None
+            if (zone["status"] == "ACTIVE" and max_distance_pct is not None and dist is not None
+                    and abs(dist) > max_distance_pct):
+                continue
+            rows.append({**zone, "distance_pct": dist})
+        rows.sort(key=lambda z: (z["status"] != "ACTIVE", -z["score"], abs(z["distance_pct"] or 0)))
+        out.extend(rows[:max_per_side] if max_per_side > 0 else rows)
     return out
 
 

@@ -148,6 +148,8 @@ def app_page(boot: dict[str, Any], assets: dict[str, str]) -> str:
     <section class="panel chart-panel" id="chartPanel">
       <div class="chart-tools">
         <div class="seg" id="tfs" role="group" aria-label="Khung thời gian"></div>
+        <!-- TM - #LIQ-WALLS - Preset hiển thị order flow -->
+        <div class="seg of-presets" id="ofPresets" role="group" aria-label="Preset hiển thị" hidden></div>
         <select id="revision" aria-label="Revision kế hoạch" hidden></select>
         <span class="chart-note" id="chartNote"></span>
   {_CHART_TOOLS}
@@ -248,6 +250,8 @@ def full_page(boot: dict[str, Any], assets: dict[str, str]) -> str:
   <select id="symbol" aria-label="Chọn cặp"></select>
   <select id="trSel" aria-label="Chọn TR" hidden></select>
   <select id="tfSel" aria-label="Khung thời gian"></select>
+  <!-- TM - #LIQ-WALLS - Preset hiển thị order flow -->
+  <div class="seg of-presets" id="ofPresets" role="group" aria-label="Preset hiển thị" hidden></div>
   <span class="fdate" id="fDate" hidden></span>
   <span class="pill run" id="fPhase" hidden></span>
   <span class="fprob" id="fProb" hidden></span>

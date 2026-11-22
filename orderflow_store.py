@@ -131,7 +131,46 @@ CREATE TABLE IF NOT EXISTS ob_snapshots_agg (
   UNIQUE (symbol, res_sec, ts)
 );
 """,
+    # TM - #LIQ-WALLS - Tường thanh khoản: moi dot tuong mot dong (wall tracker trong collector + rebuild_walls).
+    # id la GUID tat dinh (uuid5 cua symbol|side|bucket|first_seen) nen live va rebuild ghi de len nhau.
+    """
+CREATE TABLE IF NOT EXISTS liquidity_walls (
+  id              TEXT    NOT NULL PRIMARY KEY,
+  symbol          TEXT    NOT NULL,
+  side            TEXT    NOT NULL,
+  price           REAL    NOT NULL,
+  bucket_size     REAL    NOT NULL,
+  first_seen      INTEGER NOT NULL,
+  last_seen       INTEGER NOT NULL,
+  ended_at        INTEGER,
+  status          TEXT    NOT NULL,
+  qty_first       REAL,
+  qty_max         REAL,
+  qty_max_ts      INTEGER,
+  qty_last        REAL,
+  qty_avg         REAL,
+  ratio_max       REAL,
+  median_ref      REAL,
+  traded_at_level REAL,
+  touches         INTEGER,
+  qty_before_drop REAL,
+  qty_after_drop  REAL,
+  price_at_end    REAL,
+  had_gap         INTEGER NOT NULL DEFAULT 0,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_walls_first ON liquidity_walls(symbol, first_seen);
+CREATE INDEX IF NOT EXISTS ix_walls_status ON liquidity_walls(symbol, status);
+CREATE INDEX IF NOT EXISTS ix_walls_ended ON liquidity_walls(symbol, ended_at);
+CREATE INDEX IF NOT EXISTS ix_walls_updated ON liquidity_walls(symbol, updated_at);
+""",
 ]
+
+# TM - #LIQ-WALLS - Tường thanh khoản
+WALL_COLUMNS = ("id", "symbol", "side", "price", "bucket_size", "first_seen", "last_seen", "ended_at", "status",
+                "qty_first", "qty_max", "qty_max_ts", "qty_last", "qty_avg", "ratio_max", "median_ref",
+                "traded_at_level", "touches", "qty_before_drop", "qty_after_drop", "price_at_end", "had_gap",
+                "updated_at")
 
 _MIGRATED: set[str] = set()
 _LOCK = threading.Lock()
@@ -499,6 +538,85 @@ class OrderflowStore:
             return conn.execute("SELECT * FROM ob_snapshots WHERE symbol = ? AND ts > ? ORDER BY ts LIMIT ?",
                                 (symbol, after_ts, limit)).fetchall()
 
+    # ------------------------------------------------------------ dot tuong
+    # TM - #LIQ-WALLS - Tường thanh khoản
+
+    @staticmethod
+    def upsert_walls(conn: sqlite3.Connection, rows: Iterable[dict[str, Any]], now: int | None = None) -> int:
+        """Ghi / cap nhat dot tuong theo id (khoa tat dinh). Truong khong co trong bang (vd bucket) bi bo qua."""
+        stamp = now or now_ms()
+        data = [tuple(stamp if col == "updated_at" else row.get(col) for col in WALL_COLUMNS) for row in rows]
+        if not data:
+            return 0
+        cols = ", ".join(WALL_COLUMNS)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in WALL_COLUMNS if c != "id")
+        conn.executemany(f"INSERT INTO liquidity_walls ({cols}) VALUES ({', '.join('?' for _ in WALL_COLUMNS)}) "
+                         f"ON CONFLICT (id) DO UPDATE SET {updates}", data)
+        return len(data)
+
+    def walls(self, symbol: str, start: int, end: int, *, statuses: Iterable[str] | None = None,
+              now: int | None = None) -> list[dict[str, Any]]:
+        """Dot tuong co [first_seen, ended_at hoac bay gio] giao voi [start, end)."""
+        if not self.exists():
+            return []
+        now = now or now_ms()
+        sql = ("SELECT * FROM liquidity_walls WHERE symbol = ? AND first_seen < ? "
+               "AND COALESCE(ended_at, CASE WHEN status = 'ACTIVE' THEN ? ELSE last_seen END) >= ?")
+        args: list[Any] = [symbol, end, now, start]
+        wanted = [s for s in (statuses or []) if s]
+        if wanted:
+            sql += f" AND status IN ({', '.join('?' for _ in wanted)})"
+            args.extend(wanted)
+        with closing(self.conn()) as conn:
+            return [dict(r) for r in conn.execute(sql + " ORDER BY first_seen", args)]
+
+    def active_walls(self, symbol: str) -> list[dict[str, Any]]:
+        if not self.exists():
+            return []
+        with closing(self.conn()) as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM liquidity_walls WHERE symbol = ? AND status = 'ACTIVE' ORDER BY first_seen", (symbol,))]
+
+    @staticmethod
+    def close_stale_walls(conn: sqlite3.Connection, symbol: str, before: int) -> int:
+        """Collector khoi dong lai: dot ACTIVE khong cap nhat tu truoc `before` thi dong UNKNOWN tai last_seen."""
+        return conn.execute("UPDATE liquidity_walls SET status = 'UNKNOWN', ended_at = last_seen, updated_at = ? "
+                            "WHERE symbol = ? AND status = 'ACTIVE' AND last_seen < ?",
+                            (now_ms(), symbol, before)).rowcount
+
+    @staticmethod
+    def delete_walls(conn: sqlite3.Connection, symbol: str, start: int, end: int, keep_live_since: int | None) -> int:
+        """rebuild_walls: xoa dot co first_seen trong [start, end), tru dot collector dang theo doi (ACTIVE, cap nhat
+        tu keep_live_since tro di)."""
+        sql = "DELETE FROM liquidity_walls WHERE symbol = ? AND first_seen >= ? AND first_seen < ?"
+        args: list[Any] = [symbol, start, end]
+        if keep_live_since is not None:
+            sql += " AND NOT (status = 'ACTIVE' AND last_seen >= ?)"
+            args.append(keep_live_since)
+        return conn.execute(sql, args).rowcount
+
+    def walls_version(self, symbol: str) -> int:
+        """Moc updated_at moi nhat: SSE so moc nay de biet co dot moi / doi trang thai / cap nhat dinh ky."""
+        if not self.exists():
+            return 0
+        with closing(self.conn()) as conn:
+            row = conn.execute("SELECT MAX(updated_at) FROM liquidity_walls WHERE symbol = ?", (symbol,)).fetchone()
+        return int(row[0] or 0)
+
+    def wall_stats(self, symbol: str) -> dict[str, Any]:
+        """So dot ACTIVE moi phia va lan tracker ghi cuoi (trang admin)."""
+        out = {"active_bid": 0, "active_ask": 0, "updated_at": None, "total": 0}
+        if not self.exists():
+            return out
+        with closing(self.conn()) as conn:
+            for side, count in conn.execute("SELECT side, COUNT(*) FROM liquidity_walls WHERE symbol = ? "
+                                            "AND status = 'ACTIVE' GROUP BY side", (symbol,)):
+                out["active_bid" if side == "BID" else "active_ask"] = int(count)
+            row = conn.execute("SELECT MAX(updated_at), COUNT(*) FROM liquidity_walls WHERE symbol = ?",
+                               (symbol,)).fetchone()
+        out["updated_at"], out["total"] = row[0], int(row[1] or 0)
+        return out
+
     # ------------------------------------------------------------ job backfill
 
     def create_job(self, kind: str, symbol: str, from_date: str, to_date: str) -> dict[str, Any]:
@@ -557,6 +675,9 @@ class OrderflowStore:
                 ("trade_footprint", "res_sec >= 60 AND ts < ?", retention["footprint_60s_days"]),
                 ("big_trades", "ts < ?", retention["big_trades_days"]),
                 ("orderflow_gaps", "end_ts IS NOT NULL AND end_ts < ?", retention["gaps_days"]),
+                # TM - #LIQ-WALLS - Tường thanh khoản: chi xoa dot da ket thuc
+                ("liquidity_walls", "status != 'ACTIVE' AND COALESCE(ended_at, last_seen) < ?",
+                 retention.get("walls_days", 90)),
             ]
             for table, where, days in plan:
                 with conn:
