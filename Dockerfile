@@ -52,6 +52,8 @@ COPY dashboard_logic.py dashboard_store.py dashboard_auth.py dashboard_ui.py adm
 COPY admin_auth.py ./
 # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR
 COPY tr_logic.py ./
+# TM - #TREND-ZONE - Lọc xu hướng & vùng entry động (server, entry_watcher, admin_entry import module nay)
+COPY trend_zone.py ./
 # TM - #OFF-PLAN - Canh bao lenh ngoai ke hoach
 COPY off_plan_logic.py off_plan_store.py off_plan_watcher.py ./
 # TM - #BOOKMAP - Order flow Bookmap: collector chay container rieng cung image (service bamcp-orderflow)
