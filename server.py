@@ -63,6 +63,7 @@ import notifier  # TM - #ENTRY-ALERT - Entry setups & alerts
 import admin_notify
 import notify_logic
 import notify_store
+import trend_zone  # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
 import off_plan_logic  # TM - #OFF-PLAN - Canh bao lenh ngoai ke hoach
 import off_plan_store  # TM - #OFF-PLAN - Canh bao lenh ngoai ke hoach
 import off_plan_watcher  # TM - #OFF-PLAN - Canh bao lenh ngoai ke hoach
@@ -915,6 +916,7 @@ def _build_context(symbol: str, timeframe: str) -> dict[str, Any]:
     avg_volume = sum(b["volume"] for b in window) / lookback
     avg_spread = sum(b["high"] - b["low"] for b in window) / lookback
     last_spread = last["high"] - last["low"]
+    swings = _find_swings(window, int(KL["swing_strength"]))
 
     return {
         "symbol": symbol,
@@ -948,8 +950,70 @@ def _build_context(symbol: str, timeframe: str) -> dict[str, Any]:
             "volume_ratio": round(last["volume"] / avg_volume, 2) if avg_volume else None,
             "close_in_bar_pct": _pct(last["close"], last["low"], last["high"]),
         },
-        **_find_swings(window, int(KL["swing_strength"])),
+        **swings,
+        # TM - #TREND-ZONE - Xu huong theo chuoi dinh/day (2 swing high + 2 swing low gan nhat), khong theo
+        # close_position_pct. Khung 1d duoc get_context thay bang swing_state Gann khi co (_apply_gann_structure).
+        "structure": {**trend_zone.structure([s["price"] for s in swings["swing_highs"]],
+                                             [s["price"] for s in swings["swing_lows"]]), "source": "fractal"},
+        # TM - #TREND-ZONE - ATR Wilder 14 tren nen da dong (cung so voi save_setups)
+        "atr14": trend_zone.sig(trend_zone.atr(bars[-trend_zone.ATR_BARS:])),
     }
+
+
+# TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+def _atr(symbol: str, timeframe: str) -> float | None:
+    """ATR Wilder 14 cua nen DA DONG (ATR_BARS nen cuoi), cung cach tinh voi atr14 cua get_context."""
+    try:
+        rows = KLINE_STORE.get_klines(symbol, timeframe, limit=trend_zone.ATR_BARS + 2)
+    except Exception as exc:
+        print(f"BAMCP atr {symbol} {timeframe}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
+    closed, _ = _split_closed(rows, timeframe)
+    return trend_zone.atr(closed[-trend_zone.ATR_BARS:])
+
+
+def _gann_trend(sym: str) -> str | None:
+    """trend cua get_swing_state(1d) Gann khi cap bat Gann va co du pivot (khong phai ket qua rong).
+    None = giu trend fractal. Loi o day khong duoc lam hong get_context / save_setups."""
+    if not GANN_ENABLED or sym not in _gann_symbols():
+        return None
+    try:
+        state = _gann_swing_state(sym, "1d")
+    except Exception as exc:
+        print(f"BAMCP structure gann {sym}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
+    if not state.get("current_leg") or state.get("trend") not in trend_zone.TRENDS:
+        return None
+    return state["trend"]
+
+
+def _gann_structure(sym: str, block: dict[str, Any] | None) -> dict[str, Any] | None:
+    """structure 1d: last_highs / last_lows van la 2 swing fractal gan nhat (bang chung trong gate_reason), chi
+    trend lay tu swing_state Gann; rule ghi nguon. None = khong co trend Gann, giu nguyen block."""
+    trend = _gann_trend(sym)
+    if trend is None:
+        return None
+    base = dict(block or trend_zone.structure([], []))
+    return {**base, "trend": trend, "rule": f"{base.get('rule')} (trend: gann swing_state 1d)",
+            "source": "gann_swing_state"}
+
+
+def _apply_gann_structure(sym: str, contexts: dict[str, Any]) -> None:
+    block = contexts.get("1d")
+    if isinstance(block, dict) and isinstance(block.get("structure"), dict):
+        gann = _gann_structure(sym, block["structure"])
+        if gann:
+            block["structure"] = gann
+
+
+def _htf_gate_of(contexts: dict[str, Any]) -> dict[str, Any] | None:
+    """Cong HTF tu structure W / D / H4 cua get_context. None khi khong co khung nao trong ba khung do."""
+    frames = {key: tf for key, tf, _ in entry_logic.HTF_FRAMES}
+    if not any(tf in contexts for tf in frames.values()):
+        return None
+    structures = {key: (contexts.get(tf) or {}).get("structure") or {} for key, tf in frames.items()}
+    trends = {key: block.get("trend") for key, block in structures.items()}
+    return {**trends, **trend_zone.htf_gate(trends, structures)}
 
 
 # ---------------------------------------------------------------- fetcher
@@ -2588,6 +2652,14 @@ def get_context(symbol: str = "", timeframes: list[str] | None = None) -> dict[s
 
     symbol: bo trong = cap mac dinh. Moi lan goi chi phan tich MOT cap.
     timeframes: bo trong = lay tat ca khung trong config.
+    TM - #TREND-ZONE: moi khung them
+      structure {trend up|down|range, last_highs [cu, moi], last_lows [cu, moi], rule HH+HL|LH+LL|mixed, source}
+        = so 2 swing high + 2 swing low gan nhat; KHONG dung close_position_pct de gan xu huong. Khung 1d lay
+        trend tu get_swing_state(1d) Gann khi co (source gann_swing_state, rule ghi "(trend: gann swing_state 1d)";
+        last_highs / last_lows van la swing fractal).
+      atr14 = ATR Wilder 14 tren nen da dong.
+    htf_gate {w, d, h4, bias short|long|neutral, gate_reason}: short khi (W down va D down) hoac (D down va
+      H4 down), long doi xung - cung cong save_setups dung de tu choi setup nguoc HTF.
     """
     sym = _resolve_symbol(symbol)
     targets = timeframes or KL["timeframes"]
@@ -2597,9 +2669,12 @@ def get_context(symbol: str = "", timeframes: list[str] | None = None) -> dict[s
             result[tf.lower()] = _build_context(sym, tf.lower())
         except Exception as exc:
             result[tf.lower()] = {"error": str(exc)}
+    # TM - #TREND-ZONE - 1d theo swing_state Gann + cong HTF
+    _apply_gann_structure(sym, result)
+    gate = _htf_gate_of(result)
     # TM - #GANN-TW - Gann Time Windows: swing_state / time_windows_next_7d
     return {"symbol": sym, "generated_at": _now_iso(), "contexts": result,
-            **_gann_context(sym)}
+            **({"htf_gate": gate} if gate else {}), **_gann_context(sym)}
 
 
 # TM - #GANN-TW - Gann Time Windows
@@ -4440,7 +4515,9 @@ ALERTS_YAML: dict[str, Any] = {"notify": CFG.get("notify") or {}, "watcher": CFG
                                "off_plan": CFG.get("off_plan") or {},
                                # TM - #NOTIFY-CHANNEL - Tách kênh thông báo theo cặp: gia tri secret nhap tu
                                # trang admin (deploy khong co .env). Khong bao gio doc tu config.yaml.
-                               "notify_secrets": {}}
+                               "notify_secrets": {},
+                               # TM - #TREND-ZONE - cong HTF, nguong ATR, breakout, replan (sua o /admin/alerts)
+                               "trend_zone": CFG.get("trend_zone") or {}}
 # TM - #OFF-PLAN - Mac dinh cua khoi off_plan.
 # TM - #NOTIFY-CHANNEL - off_plan.channel cu chi con doc mot lan luc migration (tao route * + OFF_PLAN).
 OFF_PLAN_DEFAULTS: dict[str, Any] = {
@@ -4473,12 +4550,14 @@ def _alerts_cfg() -> dict[str, Any]:
             override = {}
             print(f"CANH BAO: {ALERTS_FILE.name} loi ({type(exc).__name__}) - dang dung config.yaml",
                   file=sys.stderr)
-        # TM - #OFF-PLAN, #NOTIFY-CHANNEL
-        for block in ("notify", "watcher", "off_plan", "notify_secrets"):
+        # TM - #OFF-PLAN, #NOTIFY-CHANNEL, #TREND-ZONE
+        for block in ("notify", "watcher", "off_plan", "notify_secrets", "trend_zone"):
             if isinstance(override, dict) and isinstance(override.get(block), dict):
                 cfg[block] = override[block]
     # TM - #OFF-PLAN - Canh bao lenh ngoai ke hoach
     cfg["off_plan"] = {**OFF_PLAN_DEFAULTS, **(cfg.get("off_plan") or {})}
+    # TM - #TREND-ZONE - mac dinh + gia tri da luu (gia tri hong giu mac dinh)
+    cfg["trend_zone"] = trend_zone.merge_cfg(cfg.get("trend_zone"))
     watcher = cfg["watcher"]
     watcher["defaults"] = {**ALERT_PARAM_DEFAULTS, **(watcher.get("defaults") or {})}
     # TM - #SETUP-PARAMS - Tham so theo cap nam trong SQLite, khong con doc tu file
@@ -4486,6 +4565,11 @@ def _alerts_cfg() -> dict[str, Any]:
     watcher["watch_symbols"] = [str(s).upper() for s in (watcher.get("watch_symbols") or [])]
     _ALERTS_CACHE.update(key=key, cfg=cfg)
     return cfg
+
+
+# TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+def _trend_cfg() -> dict[str, dict[str, Any]]:
+    return _alerts_cfg()["trend_zone"]
 
 
 def _alerts_save(block: str, value: dict[str, Any]) -> None:
@@ -4568,7 +4652,11 @@ WATCHER = entry_watcher.EntryWatcher(
     # TM - #DASHBOARD - Setup dashboard
     link=lambda setup: _dash_url(setup["symbol"], setup["bias_date"]),
     # TM - #OFF-PLAN - Canh bao lenh ngoai ke hoach thay cho UNPLANNED_POSITION khi dang bat
-    unplanned=lambda: not _op_active())
+    unplanned=lambda: not _op_active(),
+    # TM - #TREND-ZONE - cau hinh, setup con SOW/SOS, su kien can phan tich lai (ham dinh nghia phia sau)
+    trend_cfg=lambda: _trend_cfg(),
+    spawn_child=lambda parent, bar, atr: _spawn_child(parent, bar, atr),
+    after_scan=lambda now: _replan_scan(now))
 
 
 # ---------------------------------------------------------------- kenh thong bao
@@ -4714,10 +4802,15 @@ def _setup_view(setup: dict[str, Any], last: dict[str, Any] | None = None) -> di
     # TM - #TR-BRANCH - Nhanh kich ban va ten tuong minh. Setup cu chua co label thi ghep tu truong dang co.
     out.update({k: setup.get(k) for k in ("branch", "entry_event", "ref_event")})
     out["label"] = setup.get("label") or entry_logic.setup_label(setup)
+    # TM - #TREND-ZONE - cong HTF, ATR luc tao, chia tang, setup con
+    out.update({k: setup.get(k) for k in entry_store.TREND_FIELDS})
     out["state"] = {k: state[k] for k in ("max_chase", "x_max", "min_rr", "last_price",
                                           "came_from", "zone_alerted", "confirm_count",
                                           "entry_valid_count", "trigger", "confirm",
-                                          "confirm_reached") if k in state}
+                                          "confirm_reached",
+                                          # TM - #TREND-ZONE
+                                          "max_chase_src", "trigger_atr_m15", "child_code", "child_error",
+                                          "invalidated_by", "ladder_stop", "zone_checked") if k in state}
     if state.get("last_candle"):
         out["state"]["last_candle"] = _stamp(state["last_candle"])
     if state.get("triggered_at"):
@@ -4755,24 +4848,39 @@ def _setup_finish(setup: dict[str, Any], status: str, event: str,
 
 
 # TM - #ENTRY-HTF - Huong khung lon cua setup
-def _setup_trends(symbol: str) -> dict[str, str | None]:
-    """Huong W/D/H4 tu swing cua nen da dong, cung nguon voi get_context.
+def _setup_trends(symbol: str) -> dict[str, Any]:
+    """Huong W/D/H4 = structure.trend cua get_context (TM - #TREND-ZONE: chuoi dinh/day, 1d theo swing_state
+    Gann khi co). Tra {w, d, h4, "_structures": {w, d, h4}}.
 
     Server tu tinh, khong nhan tu nguoi goi: nhan la he qua cua con so, khong phai y muon.
     Thieu du lieu hoac loi thi de None, khong duoc chan viec luu setup.
     """
-    out: dict[str, str | None] = {}
+    out: dict[str, Any] = {}
+    structures: dict[str, Any] = {}
     for key, timeframe, _ in entry_logic.HTF_FRAMES:
         try:
             ctx = _build_context(symbol, timeframe)
-            last = ctx.get("last_closed_bar")
-            out[key] = entry_logic.swing_trend(
-                [s["price"] for s in ctx["swing_highs"]], [s["price"] for s in ctx["swing_lows"]],
-                float(last["close"])) if last else None
+            block = ctx.get("structure")
+            if block is None and ctx.get("last_closed_bar"):
+                block = trend_zone.structure([s["price"] for s in ctx["swing_highs"]],
+                                             [s["price"] for s in ctx["swing_lows"]])
+            if key == "d" and block is not None:
+                block = _gann_structure(symbol, block) or block
+            structures[key] = block or {}
+            out[key] = (block or {}).get("trend")
         except Exception as exc:
             print(f"BAMCP htf {symbol} {timeframe}: {type(exc).__name__}: {exc}", file=sys.stderr)
             out[key] = None
+            structures[key] = {}
+    out["_structures"] = structures
     return out
+
+
+# TM - #TREND-ZONE - Nhan htf cua setup: {w, d, h4, bias (cong HTF), gate_reason, plan_bias (save_bias)}
+def _setup_htf(trends: dict[str, Any], plan_bias: str | None) -> dict[str, Any]:
+    plain = {key: trends.get(key) for key, _, _ in entry_logic.HTF_FRAMES}
+    gate = trend_zone.htf_gate(plain, trends.get("_structures") or {})
+    return {**plain, "bias": gate["bias"], "gate_reason": gate["gate_reason"], "plan_bias": plan_bias}
 
 
 # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR
@@ -4825,33 +4933,68 @@ def _save_setups(symbol: str, setups: list[dict[str, Any]], replace: bool,
     min_rr = float(_load_rules(symbol)["min_rr"])
     params = WATCHER.params_for(symbol)
     now = int(time.time() * 1000)
+    # TM - #TREND-ZONE - cong HTF, nguong ATR, han mac dinh tao + 24h
+    tz_cfg = _trend_cfg()
+    expiry_ms = int(float(tz_cfg["setup"]["expiry_hours"]) * 3_600_000)
     # TM - #DASHBOARD - Setup dashboard: invalidate_level da bi pha thi setup se huy ngay nen gio dau
     price = _last_price(symbol)
     warnings = [] if price is not None or not setups else [
         f"chua co gia dong cua {symbol} - bo qua kiem tra invalidate_level theo gia hien tai"]
     # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR
     active_tr = PLANS.active_tr(symbol) if setups else None
+    # TM - #TREND-ZONE - Huong W/D/H4 + cong HTF tinh TRUOC khi xet tung setup (cong co the tu choi);
+    # ATR H4/H1/M15 cua nen da dong cho kiem tra vung
+    trends = _setup_trends(symbol) if setups else {}
+    atrs = {tf: _atr(symbol, tf) for tf in ("4h", "1h", "15m")} if setups else {}
     cleaned, rejected = [], []
     for index, raw in enumerate(setups):
         try:
             clean = entry_logic.validate(
                 raw, min_rr=min_rr, now_ms=now, parse_time=_parse_moment,
-                default_expiry=lambda day: _parse_moment(day, end=True),
+                default_expiry=lambda day: now + expiry_ms,
                 default_day=_today(), default_m15=bool(params.get("m15_filter", True)))
             # TM - #TR-BRANCH - Nhanh kich ban va ten tuong minh: sai la tu choi kem ly do
             clean.update(entry_logic.validate_name(raw, clean["direction"]))
+            # TM - #TREND-ZONE - Chia tang: ladder_id, tier, capital_pct
+            clean.update(trend_zone.clean_ladder(raw))
             if (price is not None and not clean["invalidate_after_confirm"]
                     and entry_logic.invalidate_broken(clean["direction"], clean["invalidate_level"], price)):
                 raise ValueError(f"invalidate_level {clean['invalidate_level']:.10g} da bi pha tai gia "
                                  f"hien tai {price:.10g} - setup se huy ngay")
             # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR
             link_warnings = _setup_tr_link(symbol, raw, clean, active_tr)
-            warnings.extend(f"setup[{index}]: {w}" for w in link_warnings)
-            # TM - #TR-BRANCH - label bo trong thi server sinh (can phase cua TR nen dat sau khi lien ket)
-            clean["label"] = clean["label"] or entry_logic.setup_label({**clean, "symbol": symbol})
+            # TM - #TREND-ZONE - Cong HTF: setup nguoc htf.bias bi tu choi tru khi TR lien ket da confirmed pha D
+            clean["htf"] = _setup_htf(trends, (_orb_bias(symbol, clean["bias_date"]) or {}).get("direction"))
+            linked = (active_tr if active_tr and clean.get("tr_id") == active_tr["id"]
+                      else PLANS.tr(clean["tr_id"]) if clean.get("tr_id") else None)
+            gate = trend_zone.gate_setup(clean["direction"], clean["branch"], clean["entry_event"], clean["htf"],
+                                         linked, tz_cfg["htf_gate"])
+            if "reject" in gate:
+                raise ValueError(gate["reject"])
+            clean.update(counter_htf=gate["counter_htf"], capital_cap_pct=gate["capital_cap_pct"])
+            # TM - #TREND-ZONE - Kiem tra vung / SL / khoang cach theo ATR: chi canh bao, luu so luc tao
+            metrics, zone_warnings = trend_zone.zone_metrics(clean, price, atrs, tz_cfg["checks"])
+            clean.update(metrics)
+            warnings.extend(f"setup[{index}]: {w}" for w in link_warnings + gate["warnings"] + zone_warnings)
             cleaned.append((index, clean))
         except ValueError as exc:
             rejected.append({"index": index, "error": str(exc)})
+    # TM - #TREND-ZONE - Cac tang cung ladder_id phai cung huong, stop, target, invalidate_level
+    existing = [] if replace else [s for s in SETUPS.active(symbol) if s.get("ladder_id")]
+    ladder_errors, ladder_sizes, ladder_warnings = trend_zone.ladder_conflicts(cleaned, existing)
+    if ladder_errors:
+        rejected.extend({"index": i, "error": e} for i, e in ladder_errors.items())
+        rejected.sort(key=lambda r: r["index"])
+        cleaned = [(i, c) for i, c in cleaned if i not in ladder_errors]
+    warnings.extend(ladder_warnings)
+    for index, clean in cleaned:
+        # TM - #TR-BRANCH - label bo trong thi server sinh (can phase cua TR nen dat sau khi lien ket)
+        clean["label"] = clean["label"] or entry_logic.setup_label({**clean, "symbol": symbol})
+        # TM - #TREND-ZONE - hau to "· T{tier}/{n}"
+        if clean.get("ladder_id"):
+            suffix = trend_zone.ladder_suffix(clean["tier"], ladder_sizes.get(clean["ladder_id"], 1))
+            if not clean["label"].endswith(suffix):
+                clean["label"] = clean["label"][:entry_logic.LABEL_MAX - len(suffix)] + suffix
     replaced = []
     plan_days: set[str] = set()
     if replace and (cleaned or not setups):
@@ -4861,9 +5004,7 @@ def _save_setups(symbol: str, setups: list[dict[str, Any]], replace: bool,
             replaced.append(old["code"])
             plan_days.add(old["bias_date"])
     saved = []
-    trends = _setup_trends(symbol) if cleaned else {}
     for index, clean in cleaned:
-        clean["htf"] = {**trends, "bias": (_orb_bias(symbol, clean["bias_date"]) or {}).get("direction")}
         row = SETUPS.insert(symbol, clean, created_by)
         verdict = check_trade(side=clean["direction"], entry=clean["entry"], stop=clean["stop"],
                               target=clean["target"], margin_usd=0.0, symbol=symbol)
@@ -4877,6 +5018,8 @@ def _save_setups(symbol: str, setups: list[dict[str, Any]], replace: bool,
                       **{k: row[k] for k in ("tr_id", "phase", "event_ref", "expects")},
                       # TM - #TR-BRANCH - Nhanh kich ban TR
                       **{k: row[k] for k in ("label", "branch", "entry_event", "ref_event")},
+                      # TM - #TREND-ZONE - cong HTF, ATR luc tao, chia tang
+                      **{k: row[k] for k in entry_store.TREND_FIELDS if k != "parent_code"},
                       "check_trade": {k: verdict[k] for k in ("would_pass", "rule_violations",
                                                               "rr", "trade_type")}})
     # TM - #DASHBOARD - Setup dashboard
@@ -4900,9 +5043,9 @@ def save_setups(symbol: str, setups: list[dict[str, Any]], replace: bool = False
       tren); target; invalidate_level (long: duoi entry); trigger_type: spring|sos|
       close_above (long), utad|sow|close_below (short), rejection|retest (ca hai).
       Tuy chon: confirm_type close_above|close_below + confirm_level; max_chase (bo trong
-      = tu tinh tu SL/TP/min_rr); trigger_params; m15_filter; expires_at ('YYYY-MM-DD HH:MM'
-      gio VN hoac epoch ms, bo trong = het ngay bias_date); bias_date (bo trong = hom nay);
-      tr_high, tr_low, tr_since; note (chi de doc, code khong kiem tra dieu kien ghi trong note).
+      = tu tinh tu SL/TP/min_rr; sow/sos bo trong = 1.0 x ATR(M15) luc trigger); trigger_params; m15_filter;
+      expires_at ('YYYY-MM-DD HH:MM' gio VN hoac epoch ms, bo trong = luc tao + 24h); bias_date (bo trong =
+      hom nay); tr_high, tr_low, tr_since; note (chi de doc, code khong kiem tra dieu kien ghi trong note).
     trigger_params chi nhan tham so ma trigger do dung, khai thua bi tu choi:
       spring: vol_mult, sma_period, ref_low | utad: vol_mult, sma_period, ref_high
       sos, sow: vol_mult, sma_period, body_pct, level
@@ -4938,12 +5081,59 @@ def save_setups(symbol: str, setups: list[dict[str, Any]], replace: bool = False
       "Chia entry: 1/2 ..., 1/2 chờ retest LPSY 70635–70800" (lenh them trong vung retest la hop le).
     TM - #BAMCP-PERF: note dai qua perf.note_limits.setup (mac dinh 500 ky tu) thi them warnings
       (perf.note_limit_mode = warn: van luu du; truncate: cat roi luu).
+    TM - #TREND-ZONE:
+      htf = {w, d, h4 (structure.trend cua get_context), bias = cong HTF short|long|neutral, gate_reason,
+        plan_bias (direction cua save_bias)}. Cong HTF (trend_zone.htf_gate.enabled, mac dinh bat):
+        bias=short -> setup long bi tu choi "ngược HTF", TRU KHI TR lien ket co SOS/JAC confirmed: khi do nhan
+        nhung counter_htf=true, capital_cap_pct=30 va chi nhan entry_event LPS/BU. bias=long doi xung (SOW
+        confirmed, chi LPSY). branch=range chi nhan khi D range; D co xu huong thi range-setup cung chieu D
+        duoc nhan, nguoc chieu bi tu choi. Bi tu choi -> rejected[] kem ly do.
+      Kiem tra theo ATR (chi canh bao, khong tu choi): vung < 0.5 x ATR(H1); entry->stop < 1.0 x ATR(M15);
+        gia cach canh gan nhat cua vung > 2.0 x ATR(H4) (tru entry_event SOW/SOS/JAC). Luu atr_h4, atr_h1,
+        atr_m15, dist_atr_h4, dist_pct luc tao.
+      Chia tang: ladder_id (vd "BTC-20261205-S-LPSY-A") + tier 1 nong | 2 giua | 3 sau + capital_pct (% han muc,
+        goi y 30/40/30). Cac tang cung ladder_id phai cung huong, stop, target, invalidate_level. Label them
+        "· T{tier}/{n}". Mot tang cham stop / invalidate_level -> cac tang con WAITING/IN_ZONE INVALIDATED
+        (ly do "ladder stop").
+      sow/sos trigger: ENTRY_VALID cho 50% von (breakout.first_pct) va server tu sinh setup LPSY/LPS con
+        (parent_code = setup cha): vung 50% than nen trigger -> open, stop = high nen trigger + 0.25 x ATR(M15),
+        target cua cha, het han 24h hoac khi gia cham target cua cha.
     """
     # TM - #BAMCP-PERF - R7
     limiter = _note_limiter()
     setups = limiter.items(setups, "setup", lambda i, s: f"setups[{i}] {s.get('entry_event') or ''}".strip())
     return _with_warnings(_save_setups(_resolve_symbol(symbol), setups, bool(replace), "claude"),
                           limiter.warnings)
+
+
+# TM - #TREND-ZONE - SOW/SOS trigger -> setup LPSY/LPS con (watcher goi)
+def _spawn_child(parent: dict[str, Any], bar: dict[str, Any], atr_m15: float | None) -> dict[str, Any] | None:
+    """Tao setup con qua dung validate cua save_setups. Tat (breakout.child_enabled=false) -> None; khong dung
+    duoc (vd khong dat min_rr) -> ValueError, watcher bao ra tin CHILD_SETUP kem ly do."""
+    cfg = _trend_cfg()["breakout"]
+    if not cfg["child_enabled"]:
+        return None
+    symbol = parent["symbol"]
+    raw = trend_zone.child_raw(parent, bar, atr_m15, cfg)
+    now = int(time.time() * 1000)
+    clean = entry_logic.validate(raw, min_rr=float(_load_rules(symbol)["min_rr"]), now_ms=now,
+                                 parse_time=_parse_moment, default_expiry=lambda day: int(raw["expires_at"]),
+                                 default_day=parent["bias_date"], default_m15=bool(parent.get("m15_filter")))
+    clean.update(entry_logic.validate_name(raw, clean["direction"]))
+    price = float(bar["close"])
+    atr_h4 = parent.get("atr_h4")
+    dist = trend_zone.zone_distance(clean["zone_low"], clean["zone_high"], price)
+    clean.update(tr_id=parent.get("tr_id"), phase=parent.get("phase"), event_ref=None, expects=None,
+                 htf=parent.get("htf") or None, counter_htf=parent.get("counter_htf"),
+                 capital_cap_pct=parent.get("capital_cap_pct"), ladder_id=None, tier=None,
+                 capital_pct=round(100 - float(cfg["first_pct"]), 4), parent_code=parent["code"],
+                 atr_h4=atr_h4, atr_h1=parent.get("atr_h1"), atr_m15=trend_zone.sig(atr_m15),
+                 dist_atr_h4=round(dist / float(atr_h4), 3) if atr_h4 and dist is not None else None,
+                 dist_pct=round(dist / price * 100, 3) if dist is not None and price else None)
+    clean["label"] = entry_logic.setup_label({**clean, "symbol": symbol})
+    row = SETUPS.insert(symbol, clean, "watcher")
+    _plan_snapshot(symbol, row["bias_date"], "child_setup")
+    return row
 
 
 # TM - #SETUP-PARAMS - Tham so setup theo cap
@@ -5045,6 +5235,201 @@ def get_setup_events(setup_id: str = "", symbol: str = "", date: str = "") -> di
                          start_ms=start, end_ms=end)
     tr_ids = [e.get("tr_id") or (e.get("details") or {}).get("tr_id") for e in rows]
     return {"count": len(rows), "events": [_event_view(e) for e in rows], "trs": _tr_briefs(tr_ids)}
+
+
+# ---------------------------------------------------------------- su kien can phan tich lai
+# TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+# Watcher goi _replan_scan sau moi lan quet: phat hien NEW_H1_SWING / TR_BREAK / PLAN_STALE / SETUP_DONE cho tung
+# cap, ghi replan_events (dedupe_key: moi su kien mot lan), gui mot tin cho cap, goi replan_webhook neu co.
+
+REPLAN_DONE_LOOKBACK_MS = 2 * 3_600_000      # SETUP_DONE: doc event setup trong 2h gan nhat (dedupe chong lap)
+REPLAN_H1_BARS = 200
+DAY_MS = 86_400_000
+
+
+def _last_bias_ms(symbol: str) -> int | None:
+    """Luc save_bias gan nhat cua cap (bias hom nay, chua co thi hom qua)."""
+    today = datetime.now(TZ).date()
+    for back in (0, 1):
+        data = _read_json(_bias_dir(symbol) / f"{(today - timedelta(days=back)).isoformat()}.json", None)
+        if isinstance(data, dict) and data.get("updated_at"):
+            try:
+                return int(datetime.fromisoformat(str(data["updated_at"])).timestamp() * 1000)
+            except ValueError:
+                continue
+    return None
+
+
+def _replan_detect(sym: str, now: int, cfg: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """[(ma, dedupe_key, details)] cua cap tai moc now. Chi doc, khong ghi."""
+    found: list[tuple[str, str, dict[str, Any]]] = []
+    h1, _ = _split_closed(KLINE_STORE.get_klines(sym, "1h", limit=REPLAN_H1_BARS), "1h")
+    h1 = [b for b in h1 if int(b["close_time"]) <= now]
+    pivots = [p for p in trend_zone.confirmed_pivots(h1, int(cfg["pivot_bars"])) if p["confirmed_at"] <= now]
+    atr_h4 = _atr(sym, "4h")
+    bias_at = _last_bias_ms(sym)
+    # NEW_H1_SWING: swing H1 (pivot_bars nen moi ben) xac nhan sau lan save_bias gan nhat
+    if bias_at is not None:
+        floor = max(bias_at, now - int(cfg["swing_lookback_hours"]) * 3_600_000)
+        for pivot in pivots:
+            if pivot["confirmed_at"] > floor:
+                found.append(("NEW_H1_SWING", f"NEW_H1_SWING:{pivot['kind']}:{pivot['t']}",
+                              {**pivot, "bias_at": bias_at}))
+    # TR_BREAK: nen H1 da dong ngoai TR khoa > k x ATR(H4); co swing H1 moi ngoai TR -> redraw_required
+    tr = PLANS.active_tr(sym)
+    if tr is not None and tr.get("id"):
+        since = int(tr.get("created_at") or tr["since"])
+        brk = trend_zone.tr_break(tr, h1, atr_h4, float(cfg["tr_break_atr_h4"]), since)
+        if brk:
+            swing = trend_zone.swing_outside(tr, pivots, brk["side"], since)
+            redraw = swing is not None
+            found.append(("TR_BREAK", f"TR_BREAK:{tr['id']}:{brk['side']}:{'redraw' if redraw else 'break'}", {
+                **brk, "tr_id": tr["id"], "tr_high": tr["tr_high"], "tr_low": tr["tr_low"],
+                "tr_timeframe": tr.get("timeframe"), "redraw_required": redraw, "swing": swing,
+                "rebuild": {**trend_zone.TR_REBUILD,
+                            "m15_ready_at": brk["t"] + trend_zone.TR_REBUILD["m15_hours"] * 3_600_000}}))
+    # PLAN_STALE: khong con setup active / moi setup active xa gia; moi ke hoach (bias / setup moi) mot lan
+    marker = max(bias_at or 0, SETUPS.last_created(sym) or 0)
+    if marker:
+        active = SETUPS.active(sym)
+        reason = trend_zone.plan_stale(active, _last_price(sym), atr_h4, float(cfg["stale_dist_atr_h4"]))
+        if reason:
+            found.append(("PLAN_STALE", f"PLAN_STALE:{marker}",
+                          {"reason": reason, "active": len(active), "marker": marker}))
+    # SETUP_DONE: setup sang FILLED / INVALIDATED / MISSED (moi nguon: watcher, log_trade, ladder stop)
+    for event in SETUPS.events(symbol=sym, start_ms=now - REPLAN_DONE_LOOKBACK_MS, limit=500):
+        if event.get("setup_id") and event["event"] in trend_zone.DONE_STATUSES:
+            details = event.get("details") or {}
+            found.append(("SETUP_DONE", f"SETUP_DONE:{event['setup_id']}:{event['event']}", {
+                "setup_code": event.get("code"), "label": event.get("label"), "status": event["event"],
+                "price": event.get("price"), "reason": details.get("reason"), "event_id": event["id"]}))
+    return found
+
+
+async def _replan_webhook(sym: str, now: int, cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """POST su kien chua gui webhook (24h) cua cap. Cooldown webhook_cooldown_min / cap, toi da
+    webhook_max_per_day lan / ngay / cap (ke ca lan loi). URL khong bao gio tra ra ngoai."""
+    url = str(cfg.get("webhook_url") or "").strip()
+    if not url:
+        return None
+    pending = [r for r in SETUPS.replan_events(symbol=sym, since=now - DAY_MS, limit=200) if r["webhook_at"] is None]
+    if not pending:
+        return None
+    calls = SETUPS.replan_webhooks(sym, now - DAY_MS)
+    cooldown = int(cfg["webhook_cooldown_min"]) * 60_000
+    if calls and now - calls[-1] < cooldown:
+        return {"skipped": "cooldown", "next_at": _stamp(calls[-1] + cooldown)}
+    if len([t for t in calls if t >= _day_window_ms(_today())[0]]) >= int(cfg["webhook_max_per_day"]):
+        return {"skipped": "max_per_day"}
+    payload = {"symbol": sym, "at": _stamp(now), "codes": list(dict.fromkeys(r["code"] for r in pending)),
+               "events": [{"id": r["id"], "code": r["code"], "at": _stamp(r["at"]), "details": r["details"]}
+                          for r in pending],
+               "dashboard_url": _dash_url(sym, _today(), tf="1h"),
+               "hint": f"Can phan tich lai {sym}: goi get_replan_events(symbol='{sym}')"}
+    error = None
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.post(url, json=payload)
+        if res.status_code >= 400:
+            error = f"HTTP {res.status_code}"
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    SETUPS.mark_replan([r["id"] for r in pending], webhook_at=now, webhook_error=error)
+    if error:
+        print(f"BAMCP replan_webhook {sym} loi: {error}", file=sys.stderr)
+    return {"sent": error is None, "events": len(pending), "error": error}
+
+
+async def _replan_scan(now: int) -> dict[str, Any]:
+    cfg = _trend_cfg()["replan"]
+    if not cfg["enabled"]:
+        return {}
+    symbols = sorted({s["symbol"] for s in SETUPS.active()} | set(_alerts_cfg()["watcher"]["watch_symbols"]))
+    out: dict[str, Any] = {}
+    for sym in symbols:
+        try:
+            found = _replan_detect(sym, now, cfg)
+        except Exception as exc:
+            out[sym] = {"error": f"{type(exc).__name__}: {exc}"}
+            print(f"BAMCP replan {sym} loi: {out[sym]['error']}", file=sys.stderr)
+            continue
+        ids = [eid for code, key, details in found
+               if (eid := SETUPS.add_replan(sym, code, key, details, now)) is not None]
+        result: dict[str, Any] = {}
+        if ids:
+            rows = SETUPS.replan_events(ids=ids)
+            alert = notifier.replan_alert(sym, rows, WATCHER.display_tz(), link=_dash_url(sym, _today(), tf="1h"))
+            try:
+                error = await WATCHER.deliver(alert)
+            except Exception as exc:          # loi gui tin khong duoc lam dung watcher
+                error = f"{type(exc).__name__}: {exc}"
+            SETUPS.mark_replan(ids, notified=not error, notify_error=error)
+            result.update(new=[r["code"] for r in rows], notify_error=error)
+        hook = await _replan_webhook(sym, now, cfg)
+        if hook:
+            result["webhook"] = hook
+        if result:
+            out[sym] = result
+    return out
+
+
+def _replan_view(row: dict[str, Any]) -> dict[str, Any]:
+    details = dict(row["details"])
+    for key in ("t", "confirmed_at", "bias_at", "m15_ready_at"):
+        if isinstance(details.get(key), (int, float)):
+            details[f"{key}_text"] = _stamp(int(details[key]))
+    if isinstance(details.get("rebuild"), dict) and details["rebuild"].get("m15_ready_at"):
+        details["rebuild"] = {**details["rebuild"], "m15_ready_text": _stamp(int(details["rebuild"]["m15_ready_at"]))}
+    return {"id": row["id"], "symbol": row["symbol"], "code": row["code"], "at": _stamp(row["at"]), "at_ms": row["at"],
+            "details": details, "notified": row["notified"], "notify_error": row["notify_error"],
+            "webhook_at": _stamp(row["webhook_at"]) if row.get("webhook_at") else None,
+            "webhook_error": row.get("webhook_error")}
+
+
+def _redraw_state(sym: str) -> dict[str, Any]:
+    """redraw_required cua TR dang hieu luc: da co TR_BREAK kem swing H1 moi ngoai TR."""
+    tr = PLANS.active_tr(sym)
+    if tr is None or not tr.get("id"):
+        return {"tr_id": None, "redraw_required": False}
+    rows = [r for r in SETUPS.replan_events(symbol=sym, since=int(tr.get("created_at") or tr["since"]), limit=500)
+            if r["code"] == "TR_BREAK" and r["details"].get("tr_id") == tr["id"]]
+    hit = next((r for r in reversed(rows) if r["details"].get("redraw_required")), None)
+    return {"tr_id": tr["id"], "tr_timeframe": tr.get("timeframe"), "redraw_required": hit is not None,
+            "broken": bool(rows), "event_id": hit["id"] if hit else (rows[-1]["id"] if rows else None)}
+
+
+@_tool_with_reasons()
+def get_replan_events(symbol: str = "", since: str = "", limit: int = 50) -> dict[str, Any]:
+    """TM - #TREND-ZONE: su kien can phan tich lai (watcher phat hien sau moi lan quet M5, moi su kien mot lan).
+
+    symbol: bo trong = moi cap. since: 'YYYY-MM-DD HH:MM' gio VN / epoch ms, bo trong = 24h gan nhat.
+    Ma su kien (moi cap):
+      NEW_H1_SWING  swing high/low H1 moi (pivot 3 nen moi ben) xac nhan sau lan save_bias gan nhat
+      TR_BREAK      nen H1 da dong nam ngoai TR khoa > 1.0 x ATR(H4). details.redraw_required = true khi da co
+                    swing H1 moi ngoai TR: ve lai TR NGAY (khong cho 24h nen M15); TR moi duoc dung tu >= 48 nen
+                    H1 (tr.timeframe = "1h") cho toi khi du 24h nen M15 (details.rebuild.m15_ready_at)
+      PLAN_STALE    khong con setup active, hoac moi setup active cach gia > 2.0 x ATR(H4) (gia hien tai)
+      SETUP_DONE    setup sang FILLED / INVALIDATED / MISSED
+    redraw_required (cap -> {tr_id, redraw_required, broken}) tinh cho TR dang hieu luc, khong phu thuoc since.
+    Moi lo su kien moi cua cap duoc gui MOT tin "Can phan tich lai {SYM}: ..." (loai tin REPLAN) va goi
+    replan_webhook neu da cau hinh o /admin/alerts (cooldown 2h / cap, toi da 4 lan / ngay / cap).
+    """
+    sym = _resolve_symbol(symbol) if str(symbol or "").strip() else None
+    now = int(time.time() * 1000)
+    since_ms = _parse_moment(since) if str(since or "").strip() else now - DAY_MS
+    if since_ms is None:
+        raise ValueError(f"since khong hop le: {since!r}")
+    rows = SETUPS.replan_events(symbol=sym, since=since_ms, limit=max(1, min(int(limit or 50), 500)))
+    watch = _alerts_cfg()["watcher"]["watch_symbols"]
+    symbols = [sym] if sym else sorted({r["symbol"] for r in rows} | set(watch))
+    cfg = _trend_cfg()["replan"]
+    return {"symbol": sym, "since": _stamp(since_ms), "count": len(rows),
+            "events": [_replan_view(r) for r in rows],
+            "redraw_required": {s: _redraw_state(s) for s in symbols},
+            "tr_rebuild": trend_zone.TR_REBUILD,
+            "replan": {"enabled": cfg["enabled"], "webhook_configured": bool(cfg["webhook_url"]),
+                       "webhook_cooldown_min": cfg["webhook_cooldown_min"],
+                       "webhook_max_per_day": cfg["webhook_max_per_day"]}}
 
 
 # ---------------------------------------------------------------- setup dashboard
@@ -5777,7 +6162,22 @@ def _save_tr(symbol: str, raw: dict[str, Any], old_status: str
                                      add_events=clean["events"], phases=clean["phases"])
         created = PLANS.create_tr(symbol, clean, plan, current["id"] if current else None, old_status)
         branch = _tr_branch_apply(symbol, None, created, plan)
-        return created, True, list(plan["warnings"]) + branch["warnings"], plan, branch
+        return created, True, list(plan["warnings"]) + branch["warnings"] + _tr_rebuild_warnings(clean), plan, branch
+
+
+# TM - #TREND-ZONE - Ve lai TR nhanh sau TR_BREAK: TR khung 1h dung tu >= 48 nen H1 toi khi du 24h nen M15
+def _tr_rebuild_warnings(clean: dict[str, Any]) -> list[str]:
+    if clean.get("timeframe") != trend_zone.TR_REBUILD["timeframe"]:
+        return []
+    span = _tf_ms("1h")
+    bars = (int(time.time() * 1000) - int(clean["since"])) // span
+    need = trend_zone.TR_REBUILD["min_bars"]
+    out = []
+    if bars < need:
+        out.append(f"TR khung 1h moi co {bars} nen H1 tu since - can >= {need} nen H1")
+    out.append(f"TR khung 1h chi dung tam sau TR_BREAK: du {trend_zone.TR_REBUILD['m15_hours']}h nen M15 thi ve "
+               "lai TR khung 15m")
+    return out
 
 
 def _update_tr(symbol: str, tr_id: str, fields: dict[str, Any], phases: Any, add_events: Any,
@@ -6029,24 +6429,31 @@ def _review_bars(symbol: str, window: tuple[int, int | None]) -> list[dict[str, 
 
 
 def _review_sync(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Tinh auto_outcome cho setup da ket thuc, luu mot lan. FILLED chua cham TP/SL thi tinh lai sau."""
+    """Tinh auto_outcome cho setup da ket thuc, luu mot lan. Chua ket luan (vd da khop, chua cham TP/SL, chua het
+    72h) thi tinh lai sau. TM - #TREND-ZONE: review luu bang cach cham cu (auto_version < REVIEW_VERSION) duoc
+    tinh lai - chay lai thong ke la ra so moi, outcome nguoi da gan giu nguyen."""
     reviews = PLANS.reviews([r["id"] for r in rows])
+    version = dashboard_logic.REVIEW_VERSION
     pending = [r for r in rows if r["status"] in entry_logic.TERMINAL
-               and (r["id"] not in reviews
-                    or (reviews[r["id"]]["auto_outcome"] is None and r["status"] == "FILLED"))]
+               and (r["id"] not in reviews or reviews[r["id"]]["auto_outcome"] is None
+                    or int(reviews[r["id"]].get("auto_version") or 1) < version)]
     if not pending:
         return reviews
+    horizon = int(float(_trend_cfg()["review"]["horizon_hours"]) * 3_600_000)
+    now = int(time.time() * 1000)
     events = SETUPS.events_of([r["id"] for r in pending])
     for setup in pending:
         history = events[setup["id"]]
         window = dashboard_logic.trigger_window(setup, history)
-        bars = _review_bars(setup["symbol"], window) if window else []
-        if window and not bars:
-            continue
-        outcome = dashboard_logic.auto_outcome(setup, history, bars)
-        if outcome is None and setup["status"] == "FILLED":
-            continue
-        reviews[setup["id"]] = PLANS.set_auto(setup["id"], outcome)
+        bars = []
+        if window:
+            # Khop truoc moc ket thuc, chay tiep toi da horizon sau do: doc nen tu trigger toi (ket thuc + horizon)
+            after, until = window
+            bars = _review_bars(setup["symbol"], (after, min(now, int(until or after) + horizon + 300_000)))
+            if not bars:
+                continue
+        outcome, meta = dashboard_logic.auto_review(setup, history, bars, horizon)
+        reviews[setup["id"]] = PLANS.set_auto(setup["id"], outcome, meta, version)
     return reviews
 
 
@@ -6128,7 +6535,7 @@ async def save_review(setup_code: str, outcome: str = "", r_multiple: float | No
                       note: str | None = None) -> dict[str, Any]:
     """Gan ket qua review cho mot setup (id hoac code). Chi ghi de truong co truyen.
 
-    outcome: tp_hit | sl_hit | be | manual_exit | not_triggered | missed | invalidated.
+    outcome: tp_hit | sl_hit | be | manual_exit | not_triggered | missed | invalidated | open_timeout.
     auto_outcome do he thong tinh tu nen M5 sau TRIGGERED va giu nguyen du outcome bi ghi de.
     r_multiple: R thuc te neu co lenh. Lenh san khop voi setup duoc tu luu vao exchange_fill_ids.
     outcome tp_hit -> kich ban active gan voi setup sang played_out; sl_hit, invalidated -> failed.
@@ -6148,6 +6555,9 @@ def _review_stats(symbol: str, from_date: str, to_date: str, group_by: str) -> d
     events = SETUPS.events_of([s["id"] for s in setups])
     # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR: schematic lay tu TR lien ket
     schematics = PLANS.tr_schematics([s.get("tr_id") for s in setups])
+    def flag(value: Any) -> str | None:
+        return None if value is None else "true" if value else "false"
+
     rows = [{"symbol": s["symbol"], "trigger_type": s["trigger_type"], "direction": s["direction"],
              "phase": s.get("phase"), "event_ref_type": tr_logic.ref_type(s.get("event_ref")),
              "expects": s.get("expects"), "schematic": schematics.get(s.get("tr_id") or ""),
@@ -6155,7 +6565,16 @@ def _review_stats(symbol: str, from_date: str, to_date: str, group_by: str) -> d
              "branch": s.get("branch"), "entry_event": s.get("entry_event"),
              "triggered": any(e["event"] == "TRIGGERED" for e in events[s["id"]]),
              "outcome": (reviews.get(s["id"]) or {}).get("outcome"),
-             "r_multiple": (reviews.get(s["id"]) or {}).get("r_multiple")} for s in setups]
+             "r_multiple": (reviews.get(s["id"]) or {}).get("r_multiple"),
+             # TM - #TREND-ZONE - touch_rate, avg_dist_atr_h4, direction_accuracy, nhom theo cong HTF / ladder
+             "status": s["status"],
+             "touched": bool((s.get("state") or {}).get("zone_alerted"))
+             or any(e["event"] == "IN_ZONE" for e in events[s["id"]]),
+             "dist_atr_h4": s.get("dist_atr_h4"),
+             "target_72h": ((reviews.get(s["id"]) or {}).get("auto_meta") or {}).get("target_72h"),
+             "htf_bias": (s.get("htf") or {}).get("bias") if s.get("counter_htf") is not None else None,
+             "counter_htf": flag(s.get("counter_htf")),
+             "ladder": "co" if s.get("ladder_id") else "khong", "tier": s.get("tier")} for s in setups]
     return {"symbol": sym, "from": from_day, "to": to_day, "group_by": group_by,
             **dashboard_logic.review_stats(rows, group_by),
             # TM - #OFF-PLAN - Trong ke hoach vs ngoai ke hoach tren vi the that
@@ -6176,6 +6595,16 @@ def get_review_stats(symbol: str = "", from_date: str = "", to_date: str = "",
     TM - #TR-BRANCH: group_by them branch (accumulation | distribution | range) | entry_event.
     TM - #OFF-PLAN: plan_compare = vi the THAT trong ke hoach vs ngoai ke hoach (so lenh, win rate, tong PnL
     chua tru phi, R trung binh), them by_classification va by_verdict (lenh ngoai ke hoach da review).
+    TM - #TREND-ZONE: auto_outcome cham lai (review cu duoc tinh lai khi goi):
+      - trigger nhung chua tung co gia khop entry (nen trigger dong vuot max_chase, gia khong quay lai entry truoc
+        khi huy / het han) -> missed, KHONG tinh tp_hit du gia cham target
+      - da khop gia dinh (ENTRY_VALID hoac gia cham entry sau trigger) roi INVALIDATED / EXPIRED -> mo phong tiep
+        tren nen M5 toi khi cham stop / target (toi da 72h): sl_hit / tp_hit / open_timeout; cung nen cham ca hai
+        -> sl_hit
+      Moi dong them touch_rate (setup co gia cham vung / tong setup bo CANCELLED, PRUNED), avg_dist_atr_h4 (luc
+      tao), direction_accuracy (setup da trigger ma gia cham target trong 72h, ke ca sau SL / setup da trigger).
+      counter_htf = thong ke nhom theo counter_htf true/false (chua_co = setup truoc ticket).
+      group_by them htf_bias (cong HTF luc tao) | counter_htf | ladder (co/khong) | tier.
     """
     return _review_stats(symbol, from_date, to_date, group_by)
 
@@ -7823,6 +8252,10 @@ def _alerts_view(date_text: str, status: str) -> dict[str, Any]:
                      "kinds": list(off_plan_logic.NOTIFY_KINDS),
                      "last_poll": {**OP_WATCHER.last_poll, "at_text": _stamp(OP_WATCHER.last_poll["at"])}
                      if OP_WATCHER.last_poll.get("at") else {}},
+        # TM - #TREND-ZONE - cong HTF, nguong ATR, breakout, replan
+        "trend_zone": cfg["trend_zone"],
+        "replan_recent": [_replan_view(r) for r in SETUPS.replan_events(since=int(time.time() * 1000) - DAY_MS,
+                                                                       limit=20)],
     }
 
 
@@ -7911,6 +8344,10 @@ async def _alerts_action(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         # TM - #OFF-PLAN - Canh bao lenh ngoai ke hoach
         if action == "off_plan_save":
             _alerts_save("off_plan", _off_plan_clean(payload))
+            return 200, {"ok": True}
+        # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+        if action == "trend_zone_save":
+            _alerts_save("trend_zone", trend_zone.clean_cfg(payload.get("trend_zone")))
             return 200, {"ok": True}
         if action == "setup_cancel":
             reason = str(payload.get("reason") or "").strip()
@@ -9539,9 +9976,16 @@ def _pack_context(sym: str) -> dict[str, Any]:
                 out[tf] = {"error": ctx["error"]}
                 continue
             out[tf] = {"last_closed_bar": ctx["last_closed_bar"], "range": ctx["range"], "vsa": ctx["vsa"],
-                       "swing_highs": ctx["swing_highs"][-keep:], "swing_lows": ctx["swing_lows"][-keep:]}
+                       "swing_highs": ctx["swing_highs"][-keep:], "swing_lows": ctx["swing_lows"][-keep:],
+                       # TM - #TREND-ZONE - xu huong theo cau truc va ATR
+                       "structure": ctx["structure"], "atr14": ctx["atr14"]}
         except Exception as exc:
             out[tf] = _pack_error(exc)
+    # TM - #TREND-ZONE - 1d theo swing_state Gann + cong HTF (cung so voi get_context / save_setups)
+    _apply_gann_structure(sym, out)
+    gate = _htf_gate_of(out)
+    if gate:
+        out["htf_gate"] = gate
     if GANN_ENABLED and sym in _gann_symbols():
         try:
             out["swing_state"] = _gann_swing_brief(sym)
@@ -9706,7 +10150,8 @@ async def get_analysis_pack(symbol: str, m15_from: str = "tr_update", notes: str
       tr = TR khoa (events, phases, levels, prob_*, branch, redraw_rule) + prob_history trong ngay
       candles {"15m": tu m15_from, "1h": 96 nen, "4h": 60 nen}: cot [t,o,h,l,c,v,is_closed 1/0,vr],
         vr = vol / SMA20 20 nen truoc; chi nen is_closed=1 moi dung cho VSA
-      context {1w, 1d, 4h: last_closed_bar, range, vsa, 3 swing high/low gan nhat; swing_state}
+      context {1w, 1d, 4h: last_closed_bar, range, vsa, 3 swing high/low gan nhat, structure, atr14; htf_gate;
+        swing_state} (TM - #TREND-ZONE: structure / htf_gate nhu get_context)
       htf_levels nhu get_chart_data
       gann {time_windows top 3 (verbose=false), sq9 (nearest_*, strongest_*, note), pivots 1w/1d 5 moi nhat}
       orderflow {status; khi collector_live va khong stale: volume_profile + cvd (tu tr.since, M15, 96 diem

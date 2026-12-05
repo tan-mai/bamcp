@@ -350,6 +350,37 @@ off_plan:
   # Loai gui tin. IN_PLAN = trong ke hoach nhung pham rule / thieu SL. Bo khoi list = van ghi, khong gui.
   notify_classifications: [IN_PLAN, EARLY, CHASE, OUT_OF_ZONE, COUNTER_PLAN, NO_PLAN, PRUNED_SETUP, ADD_OFF_PLAN]
 
+# TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+# Gia tri KHOI TAO. Sua o trang /admin/alerts (muc #TREND-ZONE) thi ban moi ghi vao paths.alerts_config_file
+# (tren volume) va thang khoi nay, co hieu luc ngay. Khoa khong khai = mac dinh trong trend_zone.py.
+trend_zone:
+  htf_gate:
+    enabled: true                    # save_setups tu choi setup nguoc cong HTF (tru TR co SOS/JAC/SOW confirmed)
+    counter_cap_pct: 30              # setup nguoc HTF duoc nhan: von toi da 30% han muc
+  checks:                            # chi canh bao khi save_setups, 0 = tat kiem tra do
+    zone_min_atr_h1: 0.5             # zone_high - zone_low >= 0.5 x ATR(H1)
+    stop_min_atr_m15: 1.0            # |entry - stop| >= 1.0 x ATR(M15)
+    dist_max_atr_h4: 2.0             # gia hien tai -> canh gan nhat cua vung <= 2.0 x ATR(H4) (tru SOW/SOS/JAC)
+  breakout:
+    max_chase_atr_m15: 1.0           # sow/sos khong khai max_chase: 1.0 x ATR(M15) luc trigger
+    first_pct: 50                    # ENTRY_VALID cua sow/sos cho 50% von, phan con lai cho setup con
+    child_enabled: true              # tu sinh setup LPSY (sow) / LPS (sos) con khi trigger
+    child_stop_atr_m15: 0.25         # stop con = high (sow) / low (sos) nen trigger +- 0.25 x ATR(M15)
+    child_hours: 24                  # setup con het han sau 24h hoac khi gia cham target cua cha
+  setup:
+    expiry_hours: 24                 # expires_at mac dinh = luc tao + 24h
+  replan:
+    enabled: true                    # NEW_H1_SWING, TR_BREAK, PLAN_STALE, SETUP_DONE -> get_replan_events + tin REPLAN
+    pivot_bars: 3                    # swing H1 = cao / thap nhat 3 nen moi ben
+    tr_break_atr_h4: 1.0             # nen H1 dong ngoai TR khoa > 1.0 x ATR(H4)
+    stale_dist_atr_h4: 2.0           # moi setup active cach gia > 2.0 x ATR(H4)
+    swing_lookback_hours: 24
+    webhook_url: ""                  # replan_webhook: nhap o /admin/alerts (POST JSON), trong = tat
+    webhook_cooldown_min: 120        # 2h / cap
+    webhook_max_per_day: 4           # toi da 4 lan / ngay / cap
+  review:
+    horizon_hours: 72                # da khop gia dinh: mo phong SL/TP toi da 72h
+
 # TM - #DASHBOARD - Setup dashboard
 # Gia tri KHOI TAO. Sua o trang /admin/dashboard-accounts thi ban moi ghi vao
 # paths.dashboard_config_file (tren volume) va thang khoi nay, co hieu luc ngay.
@@ -745,8 +776,8 @@ instructions: |
   - Ket thuc buoi phan tich bias moi sang bang save_setups(symbol=..., setups=[...],
     replace=true) cho TUNG cap: vung, trigger, entry/SL/TP, invalidate_level. Setup
     khong dat min_rr ngay tai entry bi tu choi - doc 'rejected', dung luu lai y nguyen.
-    Goi save_bias TRUOC save_setups: server tu ghi htf {w, d, h4, bias} vao setup va
-    tra htf_counter = cac khung nguoc huong setup. htf_counter khong rong thi noi ro
+    Goi save_bias TRUOC save_setups: server tu ghi htf {w, d, h4, bias = cong HTF, gate_reason,
+    plan_bias = direction cua save_bias} vao setup va tra htf_counter = cac khung nguoc huong setup. htf_counter khong rong thi noi ro
     setup do la setup nguoc khi ban vao lenh. Dieu kien trong 'note' khong duoc code
     kiem tra - chi trigger_type va trigger_params moi co hieu luc.
     trigger_type rejection BAT BUOC khai trigger_params.max_vol_mult (test, vol thap) hoac
@@ -805,6 +836,24 @@ instructions: |
   - Moi lan update_tr gui prob_evidence (thay ca danh sach) theo thang diem: htf_trend, phase_b_lows,
     phase_b_highs, test_highs, test_lows, phase_cd_event; side acc|dist; bo trong weight = lay thang diem.
     Nhac den xac suat thi noi ro day la diem bang chung, chua hieu chinh thong ke.
+
+  XU HUONG & VUNG ENTRY (#TREND-ZONE):
+  - Xu huong khung lon doc tu structure.trend cua get_context (chuoi dinh/day: LH+LL = down, HH+HL = up), KHONG
+    tu close_position_pct. htf_gate.bias (short khi W+D down hoac D+H4 down, long doi xung) la cong cua
+    save_setups: setup nguoc bias bi tu choi "ngược HTF" - chi nhan khi TR co SOS/JAC (long) / SOW (short)
+    confirmed, entry_event LPS/BU (long) / LPSY (short), va khi do von toi da 30% han muc (counter_htf=true).
+    branch=range chi khi D range; D co xu huong thi range-setup phai cung chieu D.
+  - Dat vung / SL theo atr14: vung >= 0.5 x ATR(H1), entry->stop >= 1.0 x ATR(M15), gia cach vung <= 2.0 x
+    ATR(H4) (tru SOW/SOS/JAC). Vi pham chi bi canh bao trong warnings - doc va sua, dung bo qua.
+  - Chia tang: ladder_id + tier 1/2/3 + capital_pct (goi y 30/40/30), cac tang cung stop/target/invalidate_level.
+    Mot tang cham stop/invalidate -> cac tang con cho bi huy ("ladder stop").
+  - Setup sow/sos: khong khai max_chase (server dung 1.0 x ATR M15), ENTRY_VALID chi vao 50%; server tu tao
+    setup LPSY/LPS con cho 50% con lai - bao cao ca setup con.
+  - expires_at mac dinh = luc tao + 24h.
+  - Phan tich lai theo su kien: get_replan_events(symbol) (NEW_H1_SWING, TR_BREAK, PLAN_STALE, SETUP_DONE).
+    redraw_required = true thi ve lai TR ngay (TR khung 1h tu >= 48 nen H1 cho toi khi du 24h nen M15).
+  - get_review_stats co touch_rate, direction_accuracy, avg_dist_atr_h4 va nhom counter_htf; setup trigger ma
+    chua tung khop la missed, khong phai tp_hit.
 
   LENH NGOAI KE HOACH (#OFF-PLAN): position_watcher doi chieu moi vi the moi tren san voi setup trong
   ngay, lenh lech ke hoach co ma OP-{yyyymmdd}-{SYM}-{n} va tin canh bao.

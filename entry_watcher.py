@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import entry_logic
 import notifier
+import trend_zone  # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
 
 UTC = timezone.utc
 SCAN_OFFSET_MS = 20_000
@@ -20,6 +21,8 @@ REFRESH_TIMEOUT = 15.0
 STALE_MS = 15 * 60_000
 SYSTEM_EVERY_MS = 3_600_000
 LOAD_BARS = 500
+M15_BARS = 160      # TM - #TREND-ZONE - du nen de ATR Wilder M15 hoi tu
+H1_BARS = 30
 
 
 def _now_ms() -> int:
@@ -38,9 +41,17 @@ class EntryWatcher:
                  deliver: Callable[[notifier.Alert], Awaitable[str | None]] = notifier.dispatch,
                  refresh: Callable[[str, str], Awaitable[None]] | None = None,
                  link: Callable[[dict[str, Any]], str | None] | None = None,
-                 unplanned: Callable[[], bool] | None = None) -> None:
+                 unplanned: Callable[[], bool] | None = None,
+                 # TM - #TREND-ZONE - cau hinh trend_zone, sinh setup con SOW/SOS, su kien phan tich lai
+                 trend_cfg: Callable[[], dict[str, Any]] | None = None,
+                 spawn_child: Callable[[dict[str, Any], dict[str, Any], float | None],
+                                       dict[str, Any] | None] | None = None,
+                 after_scan: Callable[[int], Awaitable[dict[str, Any]]] | None = None) -> None:
         self.store = store
         self.refresh = refresh
+        self.trend_cfg = trend_cfg
+        self.spawn_child = spawn_child
+        self.after_scan = after_scan
         # TM - #OFF-PLAN - position_watcher dang chay thi no bao lenh ngoai ke hoach (chi tiet hon),
         # watcher setup khong gui UNPLANNED_POSITION nua de khong bao hai lan
         self.unplanned = unplanned
@@ -80,6 +91,10 @@ class EntryWatcher:
     def trigger_tf(self) -> str:
         return str(self.watcher_cfg().get("trigger_tf") or "5m")
 
+    # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+    def trend(self) -> dict[str, Any]:
+        return self.trend_cfg() if self.trend_cfg else trend_zone.merge_cfg({})
+
     def next_wake(self, now: int) -> int:
         span = self.span_ms(self.trigger_tf())
         at = now // span * span + SCAN_OFFSET_MS
@@ -94,6 +109,13 @@ class EntryWatcher:
         event = self.store.event(event_id)
         if event["setup_id"]:
             setup = setup or self.store.get(event["setup_id"])
+            # TM - #TREND-ZONE - Tin cua tang ladder ghi "Tang x/n - con y tang cho"
+            if setup.get("ladder_id"):
+                members = self.store.ladder(setup["ladder_id"])
+                setup = {**setup, "ladder_info": {
+                    "n": len(members),
+                    "waiting": sum(1 for m in members if m["id"] != setup["id"]
+                                   and m["status"] not in entry_logic.TERMINAL)}}
             alert = notifier.setup_alert(setup, event, self.display_tz(),
                                          self.params_for(setup["symbol"], setup),
                                          link=self.link(setup) if self.link else None)
@@ -128,14 +150,31 @@ class EntryWatcher:
         setups = self.store.active(symbol)
         if not setups:
             return []
+        # TM - #TREND-ZONE - Setup con: thu hep vung theo nen H1 hoi dau tien truoc khi xet nen moi
+        if any(s.get("parent_code") and s["status"] == "WAITING" for s in setups):
+            if self._adjust_children(symbol, setups, now):
+                setups = self.store.active(symbol)
         tf = self.trigger_tf()
         bars = self._closed(symbol, tf, now, LOAD_BARS)
-        m15 = (self._closed(symbol, "15m", now, 50)
-               if any(s["m15_filter"] for s in setups) else [])
+        # TM - #TREND-ZONE - SOW/SOS can ATR(M15) tai nen trigger
+        breakout = any(s["trigger_type"] in entry_logic.BREAKOUT_TRIGGERS for s in setups)
+        m15 = (self._closed(symbol, "15m", now, M15_BARS if breakout else 50)
+               if breakout or any(s["m15_filter"] for s in setups) else [])
+        trend_cfg = self.trend()
+        atr_cache: dict[int, float | None] = {}
+
+        def atr_at(bar: dict[str, Any]) -> float | None:
+            key = int(bar["close_time"])
+            if key not in atr_cache:
+                rows = [b for b in m15 if int(b["close_time"]) <= key][-trend_zone.ATR_BARS:]
+                atr_cache[key] = trend_zone.atr(rows)
+            return atr_cache[key]
+
         day = datetime.fromtimestamp(now / 1000, self.tz).date().isoformat()
         out: list[tuple[int, dict[str, Any]]] = []
         for setup in setups:
             params = self.params_for(symbol, setup)
+            is_breakout = setup["trigger_type"] in entry_logic.BREAKOUT_TRIGGERS
             status, state = setup["status"], dict(setup["state"])
             events: list[dict[str, Any]] = []
             if now > int(setup["expires_at"]):
@@ -160,22 +199,122 @@ class EntryWatcher:
                         "min_rr": self.min_rr(symbol), "day": day,
                         "check": lambda price, s=setup: self.check(
                             symbol, s["direction"], price, float(s["stop"]), float(s["target"])),
+                        # TM - #TREND-ZONE - max_chase SOW/SOS theo ATR(M15), chia von
+                        "breakout": trend_cfg["breakout"],
+                        "atr_m15": atr_at(bar) if is_breakout else None,
                     }
                     status, state, new = entry_logic.step({**setup, "status": status, "state": state},
                                                           bar, ctx)
                     events.extend(new)
                     if status in entry_logic.TERMINAL:
                         break
+            # TM - #TREND-ZONE - SOW/SOS vua trigger trong lo nay: sinh setup LPSY/LPS con (mot lan moi setup)
+            if is_breakout and not state.get("child_code"):
+                child = self._child({**setup, "status": status, "state": state}, state, events, bars)
+                if child:
+                    events.append(child)
             if status == setup["status"] and state == setup["state"] and not events:
                 continue
             ids = self.store.apply(setup, status, state, events, tf)
+            final = {**setup, "status": status, "state": state}
             # TM - #ENTRY-HTF - Gui event can bao cuoi cung trong lo, khong chi event cuoi: nen
             # cham vung dau tien co the ket thuc bang event im lang (CONFIRMED, INSUFFICIENT_DATA)
             for event_id, event in zip(reversed(ids), reversed(events)):
-                if event["notify"]:
-                    out.append((event_id, {**setup, "status": status, "state": state}))
+                if event["notify"] and not event.get("separate"):
+                    out.append((event_id, final))
                     break
+            # TM - #TREND-ZONE - Tin rieng (CHILD_SETUP) luon gui, khong thay tin trang thai cua lo
+            out.extend((event_id, final) for event_id, event in zip(ids, events)
+                       if event.get("separate") and event["notify"])
+        # TM - #TREND-ZONE - Mot tang cham stop / invalidate -> cac tang con cho cung ladder INVALIDATED
+        out.extend(self._ladder_stops(setups, bars, tf))
         return out
+
+    # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+    def _child(self, setup: dict[str, Any], state: dict[str, Any], events: list[dict[str, Any]],
+               bars: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """TRIGGERED trong lo, sau do khong hong (TRIGGER_FAILED) / huy -> goi spawn_child. Tra event
+        CHILD_SETUP (tin rieng) hoac None. Loi dung setup con (vd khong dat min_rr) cung bao ra."""
+        if self.spawn_child is None:
+            return None
+        index = next((i for i in range(len(events) - 1, -1, -1) if events[i]["event"] == "TRIGGERED"), None)
+        if index is None or any(e["event"] in ("TRIGGER_FAILED", "INVALIDATED", "EXPIRED")
+                                for e in events[index:]):
+            return None
+        opened = events[index].get("candle_open_time")
+        bar = next((b for b in bars if int(b["open_time"]) == int(opened or -1)), None)
+        if bar is None:
+            return None
+        try:
+            child = self.spawn_child(setup, bar, state.get("trigger_atr_m15"))
+        except ValueError as exc:
+            state["child_error"] = str(exc)
+            details: dict[str, Any] = {"error": str(exc), "trigger_type": setup["trigger_type"]}
+        else:
+            if child is None:
+                return None
+            state["child_code"] = child["code"]
+            state.pop("child_error", None)
+            details = {"trigger_type": setup["trigger_type"], "child_code": child["code"],
+                       "child_label": child.get("label"), "entry_event": child.get("entry_event"),
+                       **{k: child.get(k) for k in ("zone_low", "zone_high", "entry", "stop", "target",
+                                                    "expires_at", "capital_pct")}}
+        return {"event": "CHILD_SETUP", "from_status": setup["status"], "to_status": setup["status"],
+                "price": float(bar["close"]), "candle_open_time": int(bar["open_time"]), "details": details,
+                "notify": True, "separate": True}
+
+    def _ladder_stops(self, setups: list[dict[str, Any]], bars: list[dict[str, Any]],
+                      tf: str) -> list[tuple[int, dict[str, Any]]]:
+        out: list[tuple[int, dict[str, Any]]] = []
+        price = float(bars[-1]["close"]) if bars else None
+        for lid in sorted({s["ladder_id"] for s in setups if s.get("ladder_id")}):
+            members = self.store.ladder(lid)
+            waiting = [m for m in members if m["status"] in trend_zone.LADDER_WAITING]
+            if not waiting:
+                continue
+            cause = trend_zone.ladder_stop_cause(members, bars)
+            if cause is None:
+                continue
+            for member in waiting:
+                state = {**member["state"], "ladder_stop": cause, "invalidated_by": "ladder_stop"}
+                event = {"event": "INVALIDATED", "from_status": member["status"], "to_status": "INVALIDATED",
+                         "price": price, "candle_open_time": None, "notify": True,
+                         "details": {"reason": "ladder stop", "ladder_id": lid, "by_code": cause["code"],
+                                     "by_tier": cause.get("tier"), "cause": cause["reason"]}}
+                ids = self.store.apply(member, "INVALIDATED", state, [event], tf)
+                out.append((ids[-1], {**member, "status": "INVALIDATED", "state": state}))
+        return out
+
+    def _adjust_children(self, symbol: str, setups: list[dict[str, Any]], now: int) -> bool:
+        """Setup con LPSY/LPS: nen H1 hoi dau tien sau trigger da dong thi dung dinh (SOW) / day (SOS) cua no
+        thu hep vung khi hep hon. Chi xet mot lan, chi khi setup con con WAITING."""
+        kids = [s for s in setups if s.get("parent_code") and s["status"] == "WAITING"
+                and not (s.get("state") or {}).get("zone_checked")]
+        if not kids:
+            return False
+        h1 = self._closed(symbol, "1h", now, H1_BARS)
+        changed = False
+        for kid in kids:
+            try:
+                parent = self.store.get(kid["parent_code"])
+            except ValueError:
+                continue
+            after = int((parent.get("state") or {}).get("triggered_at") or kid["created_at"])
+            bar = trend_zone.pullback_bar(kid["direction"], after, h1)
+            if bar is None:
+                continue
+            state = {**kid["state"], "zone_checked": int(bar["open_time"])}
+            zone = trend_zone.tightened_zone(kid, bar)
+            if zone is None:
+                self.store.apply(kid, kid["status"], state, [])
+                continue
+            auto = kid.get("label") == entry_logic.setup_label(kid)
+            label = entry_logic.setup_label({**kid, "zone_low": zone[0], "zone_high": zone[1]}) if auto else None
+            self.store.set_zone(kid, zone[0], zone[1], label, state, {
+                "reason": "nen H1 hoi dau tien sau trigger", "h1_open_time": int(bar["open_time"]),
+                "from": [kid["zone_low"], kid["zone_high"]], "to": list(zone)})
+            changed = True
+        return changed
 
     async def match_positions(self, symbol: str) -> list[tuple[int, dict[str, Any] | None]]:
         fillable = [s for s in self.store.active(symbol) if s["status"] in entry_logic.FILLABLE
@@ -328,8 +467,17 @@ class EntryWatcher:
                 sent.append(eid)
         except Exception as exc:
             errors["system"] = f"{type(exc).__name__}: {exc}"
+        # TM - #TREND-ZONE - Su kien can phan tich lai: chay sau khi da xet nen (SETUP_DONE vua ghi)
+        replan = None
+        if self.after_scan is not None:
+            try:
+                replan = await self.after_scan(self.now_ms())
+            except Exception as exc:
+                errors["replan"] = f"{type(exc).__name__}: {exc}"
         self.last_scan = {"at": now, "expected_candle": expected, "symbols": processed,
                           "notified_events": sent, "errors": errors}
+        if replan:
+            self.last_scan["replan"] = replan
         return self.last_scan
 
     async def run_forever(self) -> None:

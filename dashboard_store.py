@@ -53,6 +53,8 @@ EVENT_UPDATABLE = ("status", "note", "confirmed_by", "price")
 def _review(row: Any) -> dict[str, Any]:
     out = dict(row)
     out["exchange_fill_ids"] = _loads(out["exchange_fill_ids"], [])
+    # TM - #TREND-ZONE - meta cua lan cham tu dong
+    out["auto_meta"] = _loads(out.get("auto_meta"), None) or {}
     return out
 
 
@@ -373,15 +375,19 @@ class PlanStore:
                                 setup_ids).fetchall()
         return {r["setup_id"]: _review(r) for r in rows}
 
-    def set_auto(self, setup_id: str, outcome: str | None) -> dict[str, Any]:
-        """Ghi auto_outcome. Nguoi da gan outcome thi giu nguyen outcome cua nguoi do."""
+    def set_auto(self, setup_id: str, outcome: str | None, meta: dict[str, Any] | None = None,
+                 version: int = 1) -> dict[str, Any]:
+        """Ghi auto_outcome. Nguoi da gan outcome thi giu nguyen outcome cua nguoi do.
+        TM - #TREND-ZONE: kem auto_version (cach cham) va auto_meta (khop gia dinh, cham target 72h)."""
         with self._conn() as conn, conn:
             conn.execute(
-                "INSERT INTO setup_reviews (id, setup_id, outcome, auto_outcome, exchange_fill_ids) "
-                "VALUES (?, ?, ?, ?, '[]') ON CONFLICT(setup_id) DO UPDATE SET "
+                "INSERT INTO setup_reviews (id, setup_id, outcome, auto_outcome, exchange_fill_ids, auto_version, "
+                "auto_meta) VALUES (?, ?, ?, ?, '[]', ?, ?) ON CONFLICT(setup_id) DO UPDATE SET "
                 "auto_outcome = excluded.auto_outcome, outcome = CASE WHEN reviewed_at IS NULL "
-                "THEN excluded.outcome ELSE outcome END",
-                (str(uuid.uuid4()), setup_id, outcome, outcome))
+                "THEN excluded.outcome ELSE outcome END, auto_version = excluded.auto_version, "
+                "auto_meta = excluded.auto_meta",
+                (str(uuid.uuid4()), setup_id, outcome, outcome, int(version),
+                 json.dumps(meta, default=str) if meta is not None else None))
         return self.reviews([setup_id])[setup_id]
 
     def save_review(self, setup_id: str, *, outcome: str | None, r_multiple: float | None,

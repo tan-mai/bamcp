@@ -179,11 +179,29 @@ Username đã có thì lệnh khôi phục thành owner đang hoạt động, đ
 
 Mặc định Review vẽ **kế hoạch gốc**: mỗi phần (bias, setup, kịch bản, TR) lấy bản đầu tiên có nội dung trong ngày. Lý do: quy trình chuẩn là `save_bias` trước, nên revision 1 thường chỉ có bias. Dropdown vẫn chọn được đúng từng revision, kể cả R1. Nến luôn là thật, vẽ tới hết ngày bias + 24h.
 
-**`auto_outcome`** được tính lần đầu khi đọc setup đã kết thúc, từ nến M5 sau `TRIGGERED` đầu tiên qua được confirm: chạm TP trước là `tp_hit`, chạm SL trước hoặc cùng nến là `sl_hit`. Setup `FILLED` chưa chạm mốc nào thì để trống và tính lại lần sau. Kho không còn nến từ lúc trigger thì không kết luận.
+**`auto_outcome`** được tính khi đọc setup đã kết thúc, từ nến M5 sau `TRIGGERED` đầu tiên qua được confirm (#TREND-ZONE):
+
+- Chưa trigger: `invalidated` (setup `INVALIDATED`) hoặc `not_triggered`.
+- Trigger nhưng **chưa từng có giá khớp entry** trước khi kết thúc (nến trigger đóng vượt `max_chase` và giá không quay lại entry) thì là `missed`, kể cả khi giá chạm target.
+- Khớp giả định là `ENTRY_VALID` (khớp ở giá đóng nến đó, xét SL/TP từ nến sau) hoặc nến M5 sau trigger chạm entry (xét SL/TP ngay từ nến đó). `FILLED` thật thì xét từ trigger như trước.
+- Đã khớp thì mô phỏng tiếp trên nến M5 tới khi chạm SL hoặc TP, kể cả sau khi setup `INVALIDATED` / `EXPIRED`, tối đa 72h (`trend_zone.review.horizon_hours`): `sl_hit`, `tp_hit`, hoặc `open_timeout`. Cùng nến chạm cả hai là `sl_hit`. Chưa đủ 72h nến thì để trống, tính lại lần sau.
+- Kho không còn nến từ lúc trigger thì không kết luận.
+
+Review lưu bằng cách chấm cũ (`auto_version` < 2) được tính lại khi gọi thống kê. `outcome` người đã gán giữ nguyên.
 
 **`save_review`** ghi đè `outcome`, không đụng `auto_outcome`. Khi lưu, `tp_hit` chuyển kịch bản active gắn với setup sang `played_out`; `sl_hit`, `invalidated` sang `failed`.
 
-**Thống kê.** Win rate = thắng / lệnh đã đóng (`tp_hit`, `sl_hit`, `be`, `manual_exit`). Thắng là `tp_hit`, hoặc `be` / `manual_exit` có R dương. R trung bình chỉ tính setup có `r_multiple`. Nhóm theo `phase` (pha lúc tạo setup), `event_ref_type`, `expects`, `schematic` (của TR liên kết), `branch`, `entry_event`, hoặc nhóm chéo `direction,event_ref_type,phase`. Setup không có giá trị nằm ở nhóm `chua_co`.
+**Thống kê.** Win rate = thắng / lệnh đã đóng (`tp_hit`, `sl_hit`, `be`, `manual_exit`). Thắng là `tp_hit`, hoặc `be` / `manual_exit` có R dương. R trung bình chỉ tính setup có `r_multiple`. Nhóm theo `phase` (pha lúc tạo setup), `event_ref_type`, `expects`, `schematic` (của TR liên kết), `branch`, `entry_event`, `htf_bias` (cổng HTF lúc tạo), `counter_htf`, `ladder` (`co` / `khong`), `tier`, hoặc nhóm chéo `direction,event_ref_type,phase`. Setup không có giá trị nằm ở nhóm `chua_co`.
+
+Chỉ số thêm ở mỗi dòng (#TREND-ZONE):
+
+| Chỉ số | Cách tính |
+|---|---|
+| `touch_rate` | setup có giá chạm vùng (`zone_alerted`) / tổng setup, bỏ `CANCELLED`, `PRUNED` |
+| `avg_dist_atr_h4` | trung bình `dist_atr_h4` lúc tạo setup |
+| `direction_accuracy` | setup đã trigger mà giá chạm target trong 72h sau trigger (kể cả sau SL) / setup đã trigger (chỉ tính setup đã đủ 72h nến hoặc đã chạm) |
+
+Khối `counter_htf` luôn có: thống kê tách setup ngược HTF (`true`) và cùng chiều (`false`); setup tạo trước #TREND-ZONE nằm ở `chua_co`. Tab Thống kê hiện thêm cột Chạm vùng, Đúng hướng 72h, Cách vùng (ATR H4) và bảng Ngược HTF.
 
 ## Cấu hình
 

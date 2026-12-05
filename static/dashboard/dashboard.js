@@ -1470,8 +1470,40 @@
         : `Không có setup cho ${S.symbol} ngày ${S.date}.`));
       return;
     }
-    box.replaceChildren(...paged("setups", shown, (slice) => el("div", { class: "setup-grid" }, slice.map((setup) => setupCard(setup, price))),
+    // TM - #TREND-ZONE - Gom cac tang cung ladder_id thanh mot nhom (sap theo tier), setup le giu nguyen
+    const items = ladderItems(shown);
+    box.replaceChildren(...paged("setups", items, (slice) => el("div", { class: "setup-grid" }, slice.map((item) => (item.ladder
+      ? ladderGroup(item, price) : setupCard(item, price)))),
       () => renderSetups(rows, price)));
+  }
+
+  // TM - #TREND-ZONE - Chia tang entry: nhom theo ladder_id
+  function ladderItems(rows) {
+    const groups = new Map();
+    const items = [];
+    rows.forEach((s) => {
+      if (!s.ladder_id) { items.push(s); return; }
+      if (!groups.has(s.ladder_id)) {
+        const group = { ladder: s.ladder_id, members: [] };
+        groups.set(s.ladder_id, group);
+        items.push(group);
+      }
+      groups.get(s.ladder_id).members.push(s);
+    });
+    groups.forEach((g) => g.members.sort((a, b) => (a.tier || 0) - (b.tier || 0)));
+    return items;
+  }
+
+  function ladderGroup(group, price) {
+    const first = group.members[0];
+    const capital = group.members.map((s) => (s.capital_pct ? `T${s.tier} ${num(s.capital_pct, 0)}%` : `T${s.tier}`)).join(" · ");
+    const waiting = group.members.filter((s) => !TERMINAL.includes(s.status)).length;
+    return el("section", { class: "ladder-group", "aria-label": `Ladder ${group.ladder}` },
+      el("div", { class: "ladder-head" },
+        el("strong", {}, `Ladder ${group.ladder}`),
+        el("span", { class: "pill " + (first.direction === "long" ? "long" : "short") }, String(first.direction).toUpperCase()),
+        el("span", { class: "ladder-sub" }, `${group.members.length} tầng · còn ${waiting} chờ · ${capital} · SL ${num(first.stop)} · TP ${num(first.target)}`)),
+      el("div", { class: "ladder-tiers" }, group.members.map((s) => setupCard(s, price))));
   }
 
   function setupCard(setup, price) {
@@ -1481,6 +1513,13 @@
     const trigger = setup.trigger_type + (setup.confirm_type ? ` → ${setup.confirm_type} ${num(setup.confirm_level)}` : "");
     const counter = setup.htf_counter && setup.htf_counter.length
       ? el("span", { class: "pill warn" }, `NGƯỢC ${setup.htf_counter.join(", ")}`) : null;
+    // TM - #TREND-ZONE - setup nguoc cong HTF (von gioi han), tang ladder, setup con
+    const counterHtf = setup.counter_htf
+      ? el("span", { class: "pill warn" }, `NGƯỢC HTF${setup.capital_cap_pct ? ` · vốn ≤${num(setup.capital_cap_pct, 0)}%` : ""}`) : null;
+    const tier = setup.ladder_id ? el("span", { class: "pill" }, `T${setup.tier}${setup.capital_pct ? ` · ${num(setup.capital_pct, 0)}%` : ""}`) : null;
+    const child = setup.parent_code ? el("span", { class: "pill", title: `Setup con của ${setup.parent_code}` }, "con") : null;
+    const gate = setup.htf && setup.htf.gate_reason ? `${setup.htf.bias} — ${setup.htf.gate_reason}` : null;
+    const dist = setup.dist_atr_h4 !== null && setup.dist_atr_h4 !== undefined ? `${num(setup.dist_atr_h4, 2)}× ATR H4` : null;
     const note = setup.note ? el("details", {
       open: S.openNotes.has(setup.code),
       on: {
@@ -1504,9 +1543,10 @@
       el("span", { class: "setup-code" }, setup.code),
       el("span", { class: "pill " + dir }, setup.direction.toUpperCase()),
       el("span", { class: "pill " + (STATUS_CLASS[setup.status] || "") }, setup.status),
-      counter),
+      counter, counterHtf, tier, child),
     el("dl", { class: "facts" },
       wyckoff ? fact("Wyckoff", wyckoff, true) : null,
+      gate ? fact("Cổng HTF", gate, true) : null,
       fact("Trigger", trigger, true),
       fact("Vùng", `${num(setup.zone_low)} – ${num(setup.zone_high)}`, true),
       fact("Entry", num(setup.entry)),
@@ -1514,7 +1554,8 @@
       fact("SL", num(setup.stop)),
       fact("TP", num(setup.target)),
       fact("Điều kiện huỷ", invalid, true),
-      S.mode === "live" ? fact("Cách vùng", distanceText(setup, price), true) : null),
+      S.mode === "live" ? fact("Cách vùng", distanceText(setup, price), true) : null,
+      dist ? fact("Cách vùng lúc tạo", dist, true) : null),
     pruned ? el("p", { class: "pruned-reason" },
       `Đã loại: ${pruned.reason || "ngược nhánh TR"}${pruned.at_ms ? ` · ${full(pruned.at_ms)}` : ""}`) : null,
     note,
@@ -1645,16 +1686,27 @@
       return;
     }
     const pct = (value) => (value === null || value === undefined ? "—" : `${num(value, 1)}%`);
+    // TM - #TREND-ZONE - them ti le cham vung, khoang cach ATR luc tao, ti le dung huong
     const line = (row, cls) => el("tr", { class: cls || null },
       el("td", {}, row.key === "total" ? "Tổng" : row.key),
-      el("td", {}, String(row.setups)), el("td", {}, pct(row.trigger_rate)),
+      el("td", {}, String(row.setups)), el("td", {}, pct(row.touch_rate)), el("td", {}, pct(row.trigger_rate)),
       el("td", {}, String(row.closed)), el("td", {}, pct(row.win_rate)),
-      el("td", {}, row.avg_r === null || row.avg_r === undefined ? "—" : num(row.avg_r, 2)));
-    box.replaceChildren(
-      empty(`${data.symbol || "Mọi cặp"} · ${data.from} đến ${data.to}. Win rate tính trên lệnh đã đóng.`),
+      el("td", {}, row.avg_r === null || row.avg_r === undefined ? "—" : num(row.avg_r, 2)),
+      el("td", {}, pct(row.direction_accuracy)),
+      el("td", {}, row.avg_dist_atr_h4 === null || row.avg_dist_atr_h4 === undefined ? "—" : `${num(row.avg_dist_atr_h4, 2)}×`));
+    const head = ["Nhóm", "Setup", "Chạm vùng", "Tỉ lệ trigger", "Đã đóng", "Win rate", "R TB", "Đúng hướng 72h", "Cách vùng (ATR H4)"];
+    const counter = (data.counter_htf || []).filter((row) => row.key !== "chua_co");
+    const parts = [
+      empty(`${data.symbol || "Mọi cặp"} · ${data.from} đến ${data.to}. Win rate tính trên lệnh đã đóng; chạm vùng bỏ setup CANCELLED / PRUNED.`),
       el("div", { class: "table-wrap" }, el("table", {},
-        el("thead", {}, el("tr", {}, ["Nhóm", "Setup", "Tỉ lệ trigger", "Đã đóng", "Win rate", "R TB"].map((h) => el("th", {}, h)))),
-        el("tbody", {}, data.groups.map((row) => line(row)), line(data.total, "total")))));
+        el("thead", {}, el("tr", {}, head.map((h) => el("th", {}, h)))),
+        el("tbody", {}, data.groups.map((row) => line(row)), line(data.total, "total"))))];
+    if (counter.length) {
+      parts.push(el("div", { class: "table-wrap" }, el("table", {},
+        el("thead", {}, el("tr", {}, head.map((h, i) => el("th", {}, i ? h : "Ngược HTF")))),
+        el("tbody", {}, counter.map((row) => line(row))))));
+    }
+    box.replaceChildren(...parts);
   }
 
   async function loadStats() {

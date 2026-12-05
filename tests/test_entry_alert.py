@@ -718,13 +718,25 @@ class ServerToolsTest(unittest.TestCase):
                 mock.patch.object(server, "_orb_bias", lambda sym, day: {"direction": "short"}):
             out = server.save_setups(server.DEFAULT_SYMBOL, [raw], replace=True)
         saved = out["saved"][0]
-        self.assertEqual(saved["htf"], {"w": "up", "d": "down", "h4": None, "bias": "short"})
-        self.assertEqual(saved["htf_counter"], ["D", "bias"])
+        # TM - #TREND-ZONE - bias = cong HTF tu W/D/H4 (W up + D down: chua du cap cung huong -> neutral);
+        # direction cua save_bias chuyen sang plan_bias
+        self.assertEqual({k: saved["htf"][k] for k in ("w", "d", "h4", "bias", "plan_bias")},
+                         {"w": "up", "d": "down", "h4": None, "bias": "neutral", "plan_bias": "short"})
+        self.assertIn("chưa có W+D hoặc D+H4", saved["htf"]["gate_reason"])
+        self.assertEqual(saved["htf_counter"], ["D"])
+        self.assertFalse(saved["counter_htf"])
         view = next(s for s in server.get_setups()["setups"] if s["code"] == saved["code"])
-        self.assertEqual(view["htf_counter"], ["D", "bias"])
+        self.assertEqual(view["htf_counter"], ["D"])
         page = admin_entry._setup_rows([view])
-        self.assertIn("NGƯỢC D, bias", page)
-        self.assertIn("W tăng · D giảm · H4 ? · bias short", page)
+        self.assertIn("NGƯỢC D", page)
+        self.assertIn("W tăng · D giảm · H4 ? · bias neutral", page)
+        # TM - #TREND-ZONE - D down + H4 down -> cong short: long SPRING khong co TR SOS confirmed bi tu choi
+        contexts["4h"] = down
+        with mock.patch.object(server, "_build_context", lambda sym, tf: contexts[tf]):
+            out = server.save_setups(server.DEFAULT_SYMBOL, [raw], replace=True)
+        self.assertEqual(out["saved"], [])
+        self.assertIn("ngược HTF", out["rejected"][0]["error"])
+        self.assertEqual(out["replaced"], [], "bi tu choi het thi khong huy ke hoach cu")
 
         def broken(sym, tf):
             raise RuntimeError("doc nen loi")

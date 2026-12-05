@@ -12,14 +12,23 @@ import entry_logic
 
 SCENARIO_KINDS = ("main", "alt")
 SCENARIO_STATUSES = ("active", "played_out", "failed", "cancelled")
-OUTCOMES = ("tp_hit", "sl_hit", "be", "manual_exit", "not_triggered", "missed", "invalidated")
+OUTCOMES = ("tp_hit", "sl_hit", "be", "manual_exit", "not_triggered", "missed", "invalidated",
+            # TM - #TREND-ZONE - da khop gia dinh nhung 72h chua cham SL/TP
+            "open_timeout")
 # Ket qua cua lenh da dong. Cac ket qua con lai la khong co lenh, khong tinh win rate.
 CLOSED_OUTCOMES = ("tp_hit", "sl_hit", "be", "manual_exit")
 GROUP_BY = ("trigger_type", "direction", "symbol",
             # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR
             "phase", "event_ref_type", "expects", "schematic",
             # TM - #TR-BRANCH - Nhanh kich ban TR
-            "branch", "entry_event")
+            "branch", "entry_event",
+            # TM - #TREND-ZONE - cong HTF, setup nguoc HTF, chia tang
+            "htf_bias", "counter_htf", "ladder", "tier")
+# TM - #TREND-ZONE - Tang khi cach cham auto_outcome doi: review luu voi version cu duoc tinh lai
+REVIEW_VERSION = 2
+REVIEW_HORIZON_MS = 72 * 3_600_000
+# Setup khong tinh vao touch_rate (huy tay / thay ke hoach, loai vi nguoc nhanh TR)
+TOUCH_EXCLUDED = ("CANCELLED", "PRUNED")
 # Nhom khong co gia tri (setup luu truoc khi co TR, hoac khong khai) gom vao day
 NO_GROUP = "chua_co"
 MARKER_EVENTS = ("IN_ZONE", "TRIGGERED", "MISSED", "INVALIDATED", "EXPIRED")
@@ -215,34 +224,116 @@ def trigger_window(setup: dict[str, Any], events: list[dict[str, Any]]
 def auto_outcome(setup: dict[str, Any], events: list[dict[str, Any]],
                  bars: list[dict[str, Any]]) -> str | None:
     """Ket qua he thong tinh tu nen M5 khi setup da ket thuc. None = chua ket luan duoc.
+    TM - #TREND-ZONE: xem auto_review."""
+    return auto_review(setup, events, bars)[0]
 
-    Cung mot nen cham ca TP lan SL thi tinh sl_hit (bao thu). FILLED chua cham moc nao thi tra
-    None de lan sau tinh tiep: luc setup sang FILLED lenh moi bat dau.
-    """
-    status = setup["status"]
-    if status not in entry_logic.TERMINAL:
-        return None
-    window = trigger_window(setup, events)
-    if window is None:
-        return "invalidated" if status == "INVALIDATED" else "not_triggered"
-    after, until = window
+
+# TM - #TREND-ZONE - Cham diem dung (sua sai lech audit 01/11-05/12)
+def _touches(bar: dict[str, Any], price: float, long: bool, *, against: bool) -> bool:
+    """against=True: gia di nguoc lenh toi price (long: low <= price); False: di thuan (long: high >= price)."""
+    high, low = float(bar["high"]), float(bar["low"])
+    if against:
+        return low <= price if long else high >= price
+    return high >= price if long else low <= price
+
+
+def assumed_fill(setup: dict[str, Any], events: list[dict[str, Any]], bars: list[dict[str, Any]],
+                 after: int, until: int | None) -> dict[str, Any] | None:
+    """Khop gia dinh sau trigger, truoc moc ket thuc: ENTRY_VALID (khop o gia dong nen do, xet SL/TP tu nen sau)
+    hoac nen sau nen trigger cham entry (khop trong nen do, xet SL/TP tu chinh nen do - bao thu).
+    Nen trigger dong vuot max_chase ma gia khong quay lai entry -> None (missed)."""
     long = setup["direction"] == "long"
-    stop, target = float(setup["stop"]), float(setup["target"])
-    for bar in sorted(bars, key=lambda b: int(b["open_time"])):
-        if int(bar["open_time"]) <= after:
+    entry = float(setup["entry"])
+    valid = next((e for e in events if e["event"] == "ENTRY_VALID" and e.get("candle_open_time") is not None
+                  and int(e["candle_open_time"]) >= after), None)
+    touch = None
+    for bar in bars:
+        opened = int(bar["open_time"])
+        if opened <= after:
             continue
         if until is not None and int(bar["close_time"]) > until:
             break
-        high, low = float(bar["high"]), float(bar["low"])
-        if (low <= stop) if long else (high >= stop):
+        if valid is not None and opened > int(valid["candle_open_time"]):
+            break
+        if _touches(bar, entry, long, against=True):
+            touch = bar
+            break
+    if touch is not None:
+        return {"t": int(touch["open_time"]), "price": entry, "source": "touch", "inclusive": True}
+    if valid is not None:
+        return {"t": int(valid["candle_open_time"]), "price": float(valid.get("price") or entry),
+                "source": "entry_valid", "inclusive": False}
+    return None
+
+
+def simulate_exit(setup: dict[str, Any], bars: list[dict[str, Any]], start: int, inclusive: bool,
+                  horizon_ms: int) -> str | None:
+    """Tu moc khop chay tren nen M5 toi khi cham stop / target, toi da horizon_ms. Cung nen cham ca hai ->
+    sl_hit (bao thu). Het horizon chua cham -> open_timeout; nen chua phu toi horizon -> None (tinh lai sau)."""
+    long = setup["direction"] == "long"
+    stop, target = float(setup["stop"]), float(setup["target"])
+    end = start + horizon_ms
+    for bar in bars:
+        opened = int(bar["open_time"])
+        if opened < start or (opened == start and not inclusive):
+            continue
+        if opened >= end:
+            return "open_timeout"
+        if _touches(bar, stop, long, against=True):
             return "sl_hit"
-        if (high >= target) if long else (low <= target):
+        if _touches(bar, target, long, against=False):
             return "tp_hit"
+    if bars and int(bars[-1]["close_time"]) >= end - 1:
+        return "open_timeout"
+    return None
+
+
+def target_within(setup: dict[str, Any], after: int, bars: list[dict[str, Any]], horizon_ms: int) -> bool | None:
+    """Gia cham target trong horizon_ms sau nen trigger (ke ca sau khi da cham SL). None = nen chua du."""
+    long = setup["direction"] == "long"
+    target = float(setup["target"])
+    end = after + horizon_ms
+    for bar in bars:
+        opened = int(bar["open_time"])
+        if opened <= after:
+            continue
+        if opened >= end:
+            return False
+        if _touches(bar, target, long, against=False):
+            return True
+    if bars and int(bars[-1]["close_time"]) >= end - 1:
+        return False
+    return None
+
+
+def auto_review(setup: dict[str, Any], events: list[dict[str, Any]], bars: list[dict[str, Any]],
+                horizon_ms: int = REVIEW_HORIZON_MS) -> tuple[str | None, dict[str, Any]]:
+    """(auto_outcome, meta) cua setup da ket thuc. None = chua ket luan duoc (tinh lai lan sau).
+
+    - Chua trigger: invalidated (INVALIDATED) / not_triggered.
+    - Trigger nhung chua tung co gia khop entry truoc khi ket thuc -> missed, KHONG tinh tp_hit du gia cham target.
+    - Da khop (FILLED that, hoac khop gia dinh) -> chay tiep tren nen M5 toi khi cham stop / target, ke ca
+      sau khi INVALIDATED / EXPIRED, toi da horizon_ms: sl_hit / tp_hit / open_timeout.
+    meta: triggered, trigger_t, fill {t, price, source}, target_72h (gia cham target trong horizon sau trigger).
+    """
+    status = setup["status"]
+    if status not in entry_logic.TERMINAL:
+        return None, {}
+    window = trigger_window(setup, events)
+    if window is None:
+        return ("invalidated" if status == "INVALIDATED" else "not_triggered"), {"triggered": False}
+    after, until = window
+    rows = sorted(bars, key=lambda b: int(b["open_time"]))
+    meta: dict[str, Any] = {"triggered": True, "trigger_t": int(after),
+                            "target_72h": target_within(setup, after, rows, horizon_ms)}
     if status == "FILLED":
-        return None
-    if status == "INVALIDATED":
-        return "invalidated"
-    return "missed" if any(e["event"] == "MISSED" for e in events) else None
+        fill = {"t": int(after), "price": None, "source": "filled", "inclusive": False}
+    else:
+        fill = assumed_fill(setup, events, rows, after, until)
+    if fill is None:
+        return "missed", meta
+    meta["fill"] = {k: fill[k] for k in ("t", "price", "source")}
+    return simulate_exit(setup, rows, fill["t"], fill["inclusive"], horizon_ms), meta
 
 
 def scenario_status_for(outcome: str | None) -> str | None:
@@ -261,6 +352,12 @@ def _stat_row(key: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     for row in rows:
         name = row.get("outcome") or "chua_co"
         outcomes[name] = outcomes.get(name, 0) + 1
+    # TM - #TREND-ZONE - touch_rate (bo CANCELLED, PRUNED), avg_dist_atr_h4, direction_accuracy
+    touch_base = [r for r in rows if r.get("status") not in TOUCH_EXCLUDED]
+    touched = sum(1 for r in touch_base if r.get("touched"))
+    dists = [float(r["dist_atr_h4"]) for r in rows if r.get("dist_atr_h4") is not None]
+    judged = [r for r in rows if r.get("triggered") and r.get("target_72h") is not None]
+    hit = sum(1 for r in judged if r["target_72h"])
     return {
         "key": key, "setups": len(rows), "triggered": triggered,
         "trigger_rate": round(triggered / len(rows) * 100, 1) if rows else None,
@@ -268,6 +365,11 @@ def _stat_row(key: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
         "win_rate": round(wins / len(closed) * 100, 1) if closed else None,
         "avg_r": round(sum(rs) / len(rs), 2) if rs else None, "r_count": len(rs),
         "outcomes": outcomes,
+        "touched": touched, "touch_base": len(touch_base),
+        "touch_rate": round(touched / len(touch_base) * 100, 1) if touch_base else None,
+        "avg_dist_atr_h4": round(sum(dists) / len(dists), 2) if dists else None, "dist_count": len(dists),
+        "direction_hits": hit, "direction_base": len(judged),
+        "direction_accuracy": round(hit / len(judged) * 100, 1) if judged else None,
     }
 
 
@@ -287,8 +389,14 @@ def review_stats(rows: list[dict[str, Any]], group_by: str) -> dict[str, Any]:
         # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR: nhom cheo noi bang " / "
         key = " / ".join(NO_GROUP if row.get(k) in (None, "") else str(row[k]) for k in keys)
         groups.setdefault(key, []).append(row)
+    # TM - #TREND-ZONE - Luon kem nhom theo counter_htf (true/false) de so setup nguoc HTF voi cung chieu
+    counter: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        counter.setdefault(NO_GROUP if row.get("counter_htf") in (None, "") else str(row["counter_htf"]),
+                           []).append(row)
     return {"total": _stat_row("total", rows),
-            "groups": [_stat_row(key, groups[key]) for key in sorted(groups)]}
+            "groups": [_stat_row(key, groups[key]) for key in sorted(groups)],
+            "counter_htf": [_stat_row(key, counter[key]) for key in sorted(counter)]}
 
 
 def link_positions(groups: list[dict[str, Any]], setups: list[dict[str, Any]],

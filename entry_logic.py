@@ -62,6 +62,9 @@ ENTRY_EVENTS: dict[str, str] = {
 }
 NO_PHASE = "X"
 LABEL_MAX = 160
+# TM - #TREND-ZONE - Trigger breakout: max_chase theo ATR(M15), chia von, sinh setup LPSY/LPS con
+BREAKOUT_TRIGGERS = ("sow", "sos")
+LADDER_POST_TRIGGER = ("TRIGGERED", "CONFIRMED", "ENTRY_VALID", "MISSED", "BLOCKED")
 
 
 class InsufficientData(Exception):
@@ -310,7 +313,19 @@ def step(setup: dict[str, Any], bar: dict[str, Any], ctx: dict[str, Any]
         min_rr = float(ctx["min_rr"])
         xm = x_max(setup["direction"], entry, stop, target, min_rr)
         eff = effective_max_chase(setup.get("max_chase"), xm)
-        state.update(x_max=round(xm, 8), max_chase=round(eff, 8), min_rr=min_rr)
+        source = "x_max" if setup.get("max_chase") is None else "declared"
+        # TM - #TREND-ZONE - SOW/SOS khong khai max_chase: k x ATR(M15) tai luc trigger, thay so tinh tu R:R
+        # (so do qua nho nen breakout that bi MISSED). Khong co ATR thi giu cach cu.
+        breakout = ctx.get("breakout") or {}
+        split = None
+        if setup["trigger_type"] in BREAKOUT_TRIGGERS:
+            first = float(breakout.get("first_pct") or 50)
+            split = {"first_pct": first, "rest_pct": round(100 - first, 4)}
+            atr_m15 = state.get("trigger_atr_m15")
+            if setup.get("max_chase") is None and atr_m15:
+                eff = float(breakout.get("max_chase_atr_m15") or 1.0) * float(atr_m15)
+                source = "atr_m15"
+        state.update(x_max=round(xm, 8), max_chase=round(eff, 8), min_rr=min_rr, max_chase_src=source)
         chase = close - entry if long else entry - close
         if status != "MISSED" and chase > eff:
             emit("MISSED", "MISSED", True, chase=round(chase, 8), max_chase=round(eff, 8))
@@ -320,8 +335,10 @@ def step(setup: dict[str, Any], bar: dict[str, Any], ctx: dict[str, Any]
         verdict = ctx["check"](close)
         if verdict.get("would_pass"):
             state.update(entry_valid_count=0, entry_valid_price=close)
+            # TM - #TREND-ZONE - SOW/SOS: ENTRY_VALID cho first_pct von, phan con lai cho setup LPSY/LPS con
+            extra = {"split": split, "max_chase_src": source} if split else {}
             emit("ENTRY_VALID", "ENTRY_VALID", True, chase=round(chase, 8),
-                 max_chase=round(eff, 8), check=verdict)
+                 max_chase=round(eff, 8), check=verdict, **extra)
             return
         if status == "CONFIRMED":
             reasons = list(verdict.get("rule_violations") or [])
@@ -344,6 +361,10 @@ def step(setup: dict[str, Any], bar: dict[str, Any], ctx: dict[str, Any]
         if hit:
             state.update(triggered_at=int(bar["close_time"]), trigger=detail, confirm_count=0)
             state.pop("confirm", None)
+            # TM - #TREND-ZONE - ATR(M15) tai luc trigger: max_chase cua SOW/SOS va stop cua setup con
+            if setup["trigger_type"] in BREAKOUT_TRIGGERS and ctx.get("atr_m15"):
+                state["trigger_atr_m15"] = round(float(ctx["atr_m15"]), 8)
+                detail["atr_m15"] = state["trigger_atr_m15"]
             emit("TRIGGERED", "TRIGGERED", bool(setup.get("confirm_type")), trigger=detail)
             if not setup.get("confirm_type"):
                 emit("CONFIRMED", "CONFIRMED", False, confirm=None)
@@ -358,6 +379,20 @@ def step(setup: dict[str, Any], bar: dict[str, Any], ctx: dict[str, Any]
 
     if int(bar["close_time"]) > int(setup["expires_at"]):
         emit("EXPIRED", "EXPIRED", True, expires_at=int(setup["expires_at"]))
+        return finish()
+
+    # TM - #TREND-ZONE - Setup con LPSY/LPS het han khi gia cham target cua setup cha: nhip hoi khong con
+    if setup.get("parent_code") and ((float(bar["low"]) <= target) if not long else (float(bar["high"]) >= target)):
+        emit("EXPIRED", "EXPIRED", True, reason="giá chạm target của setup cha", target=target,
+             parent_code=setup["parent_code"])
+        return finish()
+
+    # TM - #TREND-ZONE - Tang ladder da trigger ma cham stop chung: lenh tang nay da dung lo
+    if setup.get("ladder_id") and status in LADDER_POST_TRIGGER and (
+            (float(bar["low"]) <= stop) if long else (float(bar["high"]) >= stop)):
+        state["invalidated_by"] = "stop"
+        emit("INVALIDATED", "INVALIDATED", True, reason="chạm stop", stop=stop, close=close,
+             ladder_id=setup["ladder_id"], tier=setup.get("tier"))
         return finish()
 
     inv = float(setup["invalidate_level"])
@@ -375,6 +410,7 @@ def step(setup: dict[str, Any], bar: dict[str, Any], ctx: dict[str, Any]
         m15_ok = (not setup.get("m15_filter")) or (
             m15 is not None and ((m15 < inv) if long else (m15 > inv)))
         if m15_ok:
+            state["invalidated_by"] = "invalidate_level"  # TM - #TREND-ZONE
             emit("INVALIDATED", "INVALIDATED", True, close=close, invalidate_level=inv,
                  m15_close=m15, m15_filter=bool(setup.get("m15_filter")))
             return finish()

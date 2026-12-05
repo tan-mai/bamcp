@@ -36,6 +36,11 @@ Mã setup: `{SYM}-{yyyymmdd}-{L|S}-{ACC|DIST|RNG}-{pha}-{entry_event}-{n}`, vd `
 | TRIGGERED…MISSED | FILLED | vị thế OKX mới cùng hướng, hoặc `log_trade(setup_id=...)` | có |
 | chưa kết thúc | INVALIDATED / EXPIRED / CANCELLED | đóng quá `invalidate_level` (kèm M15 nếu `m15_filter`) / quá `expires_at` / `cancel_setup` hoặc `replace=true` | có |
 | chưa kết thúc | PRUNED | TR liên kết xác định nhánh ngược hướng setup ([nhánh kịch bản](dashboard.md#nhánh-kịch-bản-và-xác-suất)) | gộp một tin cho cả lần loại |
+| TRIGGERED…BLOCKED (tầng ladder) | INVALIDATED | giá chạm `stop` chung của ladder (`invalidated_by = stop`) | có |
+| WAITING / IN_ZONE (tầng ladder) | INVALIDATED | tầng khác cùng `ladder_id` chạm stop / `invalidate_level` (lý do `ladder stop`) | mỗi tầng một tin |
+| chưa kết thúc (setup con) | EXPIRED | giá chạm `target` của setup cha | có |
+
+`expires_at` bỏ trống = **lúc tạo + 24h** (`trend_zone.setup.expiry_hours`), không còn là 23:59 ngày `bias_date`.
 
 **Chạm lại vùng.** Giá ra khỏi vùng rồi quay lại thì không gửi tin IN_ZONE nữa (event vẫn ghi, `details.repeat = true`), nhưng trigger vẫn được xét nên TRIGGERED / ENTRY_VALID vẫn báo. Setup đã INVALIDATED thì bỏ qua hoàn toàn, giá quay lại vùng cũng không làm gì.
 
@@ -68,13 +73,87 @@ Thứ tự ưu tiên: `trigger_params` của setup, rồi `setup_params` của c
 - Dòng đã có không bị ghi đè, kể cả khi sửa `config.yaml`, nên muốn đổi thì sửa ở `/admin/alerts` (có hiệu lực ngay).
 - `rejection_test_max_vol` và `rejection_stopping_min_vol` chỉ là số gợi ý. Watcher không đọc trực tiếp, Claude lấy từ `get_setup_params` rồi khai vào `trigger_params` của setup.
 
-## Hướng khung lớn
+## Xu hướng khung lớn và cổng HTF
 
-Lúc lưu setup, server tự ghi `htf` = `{w, d, h4, bias}`.
+`get_context` trả mỗi khung (#TREND-ZONE):
 
-- W/D/H4 tính từ swing của nến đã đóng (cùng nguồn `get_context`): `up` khi đỉnh và đáy cao dần, `down` khi đỉnh và đáy thấp dần, còn lại `range`. Đóng vượt swing vừa rồi ngược hướng thì về `range`. Thiếu dữ liệu thì `null`.
-- `bias` lấy từ `save_bias` của `bias_date`, nên phải `save_bias` trước `save_setups`.
-- `htf_counter` liệt kê các khung ngược hướng setup, không chặn lưu. Tin IN_ZONE, TRIGGERED, ENTRY_VALID, MISSED, BLOCKED và trang admin hiện nhãn `NGƯỢC ...` cùng dòng `Khung lớn`.
+```json
+"structure": {"trend": "down", "last_highs": [62206.9, 61479.0], "last_lows": [57256.5, 50818.9],
+              "rule": "LH+LL", "source": "fractal"},
+"atr14": 812.4
+```
+
+- So 2 swing high và 2 swing low gần nhất (`swing_highs` / `swing_lows`): đỉnh **và** đáy thấp dần là `down` (`LH+LL`), cao dần cả hai là `up` (`HH+HL`), còn lại `range` (`mixed`). Không dùng `close_position_pct`. Thiếu swing thì `trend = null`.
+- Khung 1d: cặp bật Gann và `get_swing_state(1d)` có kết quả thì `trend` lấy từ đó, `source = gann_swing_state`, `rule` ghi `"(trend: gann swing_state 1d)"`. `last_highs` / `last_lows` vẫn là swing fractal.
+- `atr14` là ATR Wilder 14 trên nến đã đóng.
+- `htf_gate = {w, d, h4, bias, gate_reason}`: `bias = short` khi (W down và D down) hoặc (D down và H4 down), `long` đối xứng, còn lại `neutral`. Ví dụ `gate_reason`: `"D down (LH 62206.9→61479) + H4 down"`.
+
+Lúc lưu setup, server tự ghi `htf = {w, d, h4, bias, gate_reason, plan_bias}`: W/D/H4 là `structure.trend` ở trên, `bias` là cổng HTF, `plan_bias` là `direction` của `save_bias` ngày `bias_date`. `htf_counter` liệt kê các khung ngược hướng setup. Tin IN_ZONE, TRIGGERED, ENTRY_VALID, MISSED, BLOCKED và trang admin hiện nhãn `NGƯỢC ...` cùng dòng `Khung lớn`.
+
+**Cổng HTF** (`trend_zone.htf_gate.enabled`, mặc định bật). Bị từ chối thì nằm trong `rejected[]` kèm lý do bắt đầu bằng `ngược HTF`:
+
+| Điều kiện | Kết quả |
+|---|---|
+| `htf.bias = short`, setup long | Từ chối, **trừ khi** TR liên kết có `SOS` hoặc `JAC` `confirmed`: khi đó nhận nhưng chỉ với `entry_event` `LPS` / `BU`, gắn `counter_htf = true`, `capital_cap_pct = 30` |
+| `htf.bias = long`, setup short | Đối xứng: ngoại lệ khi TR có `SOW` confirmed, chỉ `LPSY` |
+| `branch = range` | Chỉ nhận khi `htf.d = range`. D có xu hướng thì range-setup cùng chiều D được nhận (coi như LPS / LPSY, có warning), ngược chiều D bị từ chối |
+
+Setup `counter_htf` có nhãn `NGƯỢC HTF — vốn tối đa 30% hạn mức` trong tin và trên dashboard.
+
+## Kiểm tra vùng theo ATR
+
+Lúc `save_setups`, chỉ **cảnh báo** (`warnings[]`), chưa từ chối. Ngưỡng sửa ở `/admin/alerts`, `0` = tắt.
+
+| Kiểm tra | Ngưỡng mặc định |
+|---|---|
+| Độ rộng vùng `zone_high − zone_low` | ≥ 0.5 × ATR(H1) |
+| Khoảng cách `entry → stop` | ≥ 1.0 × ATR(M15) |
+| Giá hiện tại tới cạnh gần nhất của vùng | ≤ 2.0 × ATR(H4), trừ `entry_event` SOW / SOS / JAC |
+
+Setup lưu kèm `atr_h4`, `atr_h1`, `atr_m15`, `dist_atr_h4`, `dist_pct` tại lúc tạo (dùng cho thống kê `avg_dist_atr_h4`).
+
+## Chia tầng entry
+
+| Trường | Ý nghĩa |
+|---|---|
+| `ladder_id` | Khoá nhóm, vd `BTC-20261205-S-LPSY-A`. Các tầng phải cùng hướng, `stop`, `target`, `invalidate_level`, không trùng `tier` (sai thì từ chối) |
+| `tier` | `1` nông, `2` giữa, `3` sâu. Bắt buộc khi có `ladder_id` |
+| `capital_pct` | % hạn mức cho tầng (gợi ý 30/40/30). Tổng > 100% thì cảnh báo |
+
+- Mỗi tầng theo dõi độc lập (trigger / confirm như cũ). Label thêm hậu tố `· T{tier}/{n}`.
+- Một tầng đã trigger chạm `stop`, tầng `FILLED` mà giá chạm `stop`, hoặc một tầng `INVALIDATED` (quá `invalidate_level`): các tầng còn `WAITING` / `IN_ZONE` cùng `ladder_id` chuyển `INVALIDATED`, lý do `ladder stop`.
+- Tin FILLED của tầng ghi `Tầng x/3 – còn y tầng chờ`. Dashboard gom các tầng cùng `ladder_id` thành một nhóm.
+
+## Breakout SOW / SOS
+
+- `trigger_type` `sow` / `sos` không khai `max_chase` thì `max_chase = 1.0 × ATR(M15)` tại nến trigger (`state.max_chase_src = atr_m15`), thay số tính từ R:R. Có khai `max_chase` thì giữ cách cũ.
+- `ENTRY_VALID` của SOW / SOS chỉ cho **50%** vốn (`trend_zone.breakout.first_pct`). Tin ghi `Vào 50% vốn · 50% còn lại chờ LPSY con ...`. `check_trade` vẫn chấm R:R tại giá đó.
+- Khi trigger (không hỏng trong cùng lô), server tự tạo setup con và gửi tin `SOW trigger → đã tạo LPSY con <label>` (event `CHILD_SETUP` trên setup cha):
+
+| | SOW → LPSY | SOS → LPS |
+|---|---|---|
+| Vùng | `[close + 0.5 × thân, open]` của nến trigger | `[open, close − 0.5 × thân]` |
+| Entry | cạnh dưới vùng (50% thân) | cạnh trên vùng (50% thân) |
+| Stop | high nến trigger + 0.25 × ATR(M15) | low nến trigger − 0.25 × ATR(M15) |
+| `invalidate_level` | high nến trigger | low nến trigger |
+| Trigger | `retest` (hồi về vùng vol thấp, đóng lại dưới / trên vùng) | như trên |
+
+  `target` = target của cha, `capital_pct` = phần còn lại (50%), `parent_code` = mã setup cha, `branch` như cha. Hết hạn sau 24h hoặc khi giá chạm target của cha. Nến H1 hồi đầu tiên sau trigger đã đóng (nến tăng với SOW, nến giảm với SOS) thì đỉnh / đáy của nó thu hẹp vùng nếu hẹp hơn (event `ZONE_ADJUSTED`, chỉ khi setup con còn `WAITING`). Setup con không đạt `min_rr` thì không tạo, tin `CHILD_SETUP` ghi lý do.
+
+## Phân tích lại theo sự kiện
+
+Sau mỗi lần quét, watcher xét từng cặp (cặp có setup đang chạy và `watch_symbols`):
+
+| Mã | Điều kiện |
+|---|---|
+| `NEW_H1_SWING` | swing high / low H1 mới (cao / thấp nhất 3 nến mỗi bên) xác nhận sau lần `save_bias` gần nhất |
+| `TR_BREAK` | nến H1 đã đóng nằm ngoài TR khoá > 1.0 × ATR(H4). Có swing H1 mới ngoài TR thì `redraw_required = true` |
+| `PLAN_STALE` | không còn setup active, hoặc mọi setup active cách giá hiện tại > 2.0 × ATR(H4). Một lần cho mỗi kế hoạch (bias / setup mới) |
+| `SETUP_DONE` | setup chuyển `FILLED` / `INVALIDATED` / `MISSED` |
+
+- Mỗi sự kiện ghi một lần vào `replan_events`, đọc bằng `get_replan_events(symbol, since)`. Các sự kiện mới của một cặp trong lần quét gộp thành **một** tin `Cần phân tích lại {SYM}: {mã} …` (loại tin `REPLAN`, route ở [`/admin/notify`](notify.md)).
+- `replan_webhook` (nhập ở `/admin/alerts`): POST JSON `{symbol, codes, events, dashboard_url, hint}`. Cooldown 2h / cặp, tối đa 4 lần / ngày / cặp (kể cả lần lỗi). Sự kiện bị cooldown chặn được gửi ở lần gọi kế tiếp. URL không bao giờ trả qua tool.
+- `redraw_required` (`TR_BREAK` + swing H1 mới ngoài TR): vẽ lại TR ngay, không chờ 24h nến M15. TR mới được dựng từ ≥ 48 nến H1 (`tr.timeframe = "1h"`) cho tới khi đủ 24h nến M15; `save_scenarios` cảnh báo khi TR khung 1h chưa đủ 48 nến.
 
 ## Tên setup và nhánh kịch bản
 
@@ -128,6 +207,7 @@ Mỗi lượt quét, cặp có setup từ TRIGGERED trở đi thì đọc vị t
 
 - Ô tóm tắt kênh thông báo kèm link sang [`/admin/notify`](notify.md#trang-adminnotify): kênh, route, gửi thử nằm ở trang đó.
 - Watcher bật/tắt, `watch_symbols`, `plan_deadline_utc`, bảng tham số mặc định và override theo cặp.
+- Mục **#TREND-ZONE**: cổng HTF, ngưỡng ATR, breakout SOW/SOS, hạn mặc định của setup, phân tích lại theo sự kiện, `replan_webhook`, khung mô phỏng chấm điểm; kèm bảng sự kiện cần phân tích lại trong 24h. Giá trị khởi tạo ở khối `trend_zone` của `config.yaml`.
 - Danh sách setup theo ngày/trạng thái, timeline event, huỷ, form tạo setup tay.
 
 Tham số theo cặp lưu vào bảng `setup_params`, phần còn lại vào `alerts/config.json`, đều có hiệu lực ngay.
@@ -137,3 +217,4 @@ Tham số theo cặp lưu vào bảng `setup_params`, phần còn lại vào `al
 - Setup tạo trước khi có hướng khung lớn thì không có nhãn `NGƯỢC ...`.
 - Setup lưu trước khi có `invalidate_after_confirm` giữ hành vi cũ.
 - Setup lưu trước khi có `branch` giữ mã cũ và để trống `branch`, `entry_event`; `label` được ghép lúc đọc.
+- Setup lưu trước #TREND-ZONE: `htf.bias` là direction của `save_bias` (nghĩa cũ), `counter_htf` = `null` (nhóm `chua_co` trong thống kê), không có ATR lúc tạo. Review chấm theo cách cũ được tính lại ở lần gọi `get_review_stats` kế tiếp.

@@ -402,6 +402,39 @@ CREATE TABLE IF NOT EXISTS tool_metrics (
 CREATE INDEX IF NOT EXISTS ix_tool_metrics_ts ON tool_metrics(ts);
 CREATE INDEX IF NOT EXISTS ix_tool_metrics_symbol ON tool_metrics(symbol, ts);
 """,
+    # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+    # setups: cong HTF (counter_htf, capital_cap_pct), ATR luc tao, chia tang (ladder_id, tier, capital_pct),
+    # setup con LPSY/LPS (parent_code). setup_reviews: auto_version tang khi cach cham doi -> tinh lai,
+    # auto_meta = khop gia dinh, cham target trong 72h. replan_events: su kien can phan tich lai.
+    """
+ALTER TABLE setups ADD COLUMN counter_htf INTEGER;
+ALTER TABLE setups ADD COLUMN capital_cap_pct REAL;
+ALTER TABLE setups ADD COLUMN atr_h4 REAL;
+ALTER TABLE setups ADD COLUMN atr_h1 REAL;
+ALTER TABLE setups ADD COLUMN atr_m15 REAL;
+ALTER TABLE setups ADD COLUMN dist_atr_h4 REAL;
+ALTER TABLE setups ADD COLUMN dist_pct REAL;
+ALTER TABLE setups ADD COLUMN ladder_id TEXT;
+ALTER TABLE setups ADD COLUMN tier INTEGER;
+ALTER TABLE setups ADD COLUMN capital_pct REAL;
+ALTER TABLE setups ADD COLUMN parent_code TEXT;
+CREATE INDEX IF NOT EXISTS ix_setups_ladder ON setups(ladder_id);
+ALTER TABLE setup_reviews ADD COLUMN auto_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE setup_reviews ADD COLUMN auto_meta TEXT;
+CREATE TABLE IF NOT EXISTS replan_events (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  symbol        TEXT NOT NULL,
+  code          TEXT NOT NULL,
+  at            INTEGER NOT NULL,
+  dedupe_key    TEXT NOT NULL UNIQUE,
+  details       TEXT,
+  notified      INTEGER NOT NULL DEFAULT 0,
+  notify_error  TEXT,
+  webhook_at    INTEGER,
+  webhook_error TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_replan_symbol ON replan_events(symbol, at);
+""",
 ]
 
 _MIGRATED: set[str] = set()

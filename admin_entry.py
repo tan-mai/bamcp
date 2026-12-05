@@ -7,6 +7,7 @@ from typing import Any
 
 import admin_ui
 import entry_logic
+import trend_zone  # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
 
 CSS = """
   table.params td { vertical-align:middle; }
@@ -98,6 +99,20 @@ __CFG_WARNING__
     <div class="actions"><button type="button" class="primary" id="b_watcher">Lưu watcher</button></div>
   </div>
 
+  <!-- TM - #TREND-ZONE - Lọc xu hướng & vùng entry động -->
+  <div class="card">
+    <h2>Xu hướng &amp; vùng entry · #TREND-ZONE</h2>
+    <p class="hint">Cổng HTF của save_setups, ngưỡng ATR khi lưu setup (chỉ cảnh báo), breakout SOW/SOS (max_chase,
+      chia vốn, setup LPSY/LPS con), phân tích lại theo sự kiện và replan_webhook. Có hiệu lực ngay.</p>
+    __TZ_SECTIONS__
+    <div class="actions"><button type="button" class="primary" id="b_trend">Lưu #TREND-ZONE</button></div>
+    <label>Sự kiện cần phân tích lại (24h gần nhất)</label>
+    <div class="scroll"><table>
+      <thead><tr><th>Lúc</th><th>Cặp</th><th>Mã</th><th>Chi tiết</th><th>Tin</th><th>Webhook</th></tr></thead>
+      <tbody>__TZ_EVENTS__</tbody>
+    </table></div>
+  </div>
+
   <!-- TM - #OFF-PLAN - Canh bao lenh ngoai ke hoach -->
   <div class="card">
     <h2>Off-plan · lệnh ngoài kế hoạch</h2>
@@ -175,6 +190,19 @@ $("b_off_plan").addEventListener("click", async (e) => {
     no_stop_grace_seconds: num("op_grace"), revenge_window_minutes: num("op_revenge"),
     notify_classifications: kinds}, e.target);
   if (data) { say("Đã lưu off-plan", true); setTimeout(() => location.reload(), 700); }
+});
+
+// TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+$("b_trend").addEventListener("click", async (e) => {
+  const block = {};
+  document.querySelectorAll("[data-tz-section]").forEach((box) => {
+    const section = box.dataset.tzSection, key = box.dataset.tzKey;
+    block[section] = block[section] || {};
+    block[section][key] = box.type === "checkbox" ? box.checked
+      : (box.dataset.tzKind === "url" ? box.value.trim() : (box.value.trim() === "" ? null : Number(box.value)));
+  });
+  const data = await act({action: "trend_zone_save", trend_zone: block}, e.target);
+  if (data) { say("Đã lưu #TREND-ZONE", true); setTimeout(() => location.reload(), 700); }
 });
 
 $("b_create").addEventListener("click", async (e) => {
@@ -291,6 +319,14 @@ def _setup_rows(rows: list[dict[str, Any]]) -> str:
         counter = s.get("htf_counter") or []
         htf = (f'<div class="small">{_e(entry_logic.htf_text(s.get("htf")))}</div>'
                + (f'<span class="pill no">NGƯỢC {_e(", ".join(counter))}</span>' if counter else ""))
+        # TM - #TREND-ZONE - setup nguoc cong HTF (von gioi han), setup con, khoang cach theo ATR luc tao
+        if s.get("counter_htf"):
+            cap = s.get("capital_cap_pct")
+            htf += f'<span class="pill no">NGƯỢC HTF{f" · vốn ≤{cap:g}%" if cap else ""}</span>'
+        if s.get("parent_code"):
+            htf += f'<div class="small">con của {_e(s["parent_code"])}</div>'
+        if s.get("dist_atr_h4") is not None:
+            htf += f'<div class="small">cách vùng {_e(s["dist_atr_h4"])}× ATR H4 lúc tạo</div>'
         # TM - #TR-BRANCH - Ten tuong minh va ly do loai
         label = f'<div class="small">{_e(s.get("label"))}</div>' if s.get("label") else ""
         pruned = ((s.get("state") or {}).get("pruned") or {}).get("reason")
@@ -329,6 +365,76 @@ def _param_rows(keys: list[str], defaults: dict[str, Any], overrides: dict[str, 
             cells.append(f'<td><input type="text" data-key="{_e(key)}" data-symbol="{_e(sym)}" '
                          f'data-kind="{kind}" value="{_e("" if ov is None else str(ov).lower() if isinstance(ov, bool) else ov)}"></td>')
         out.append("<tr>" + "".join(cells) + "</tr>")
+    return "".join(out)
+
+
+# TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+TZ_SECTIONS = {
+    "htf_gate": "Cổng HTF", "checks": "Kiểm tra vùng theo ATR (cảnh báo)", "breakout": "Breakout SOW/SOS",
+    "setup": "Setup", "replan": "Phân tích lại theo sự kiện", "review": "Chấm điểm",
+}
+TZ_LABELS = {
+    ("htf_gate", "enabled"): "Bật cổng HTF (từ chối setup ngược HTF)",
+    ("htf_gate", "counter_cap_pct"): "Vốn tối đa setup ngược HTF (%)",
+    ("checks", "zone_min_atr_h1"): "Vùng tối thiểu (× ATR H1, 0 = tắt)",
+    ("checks", "stop_min_atr_m15"): "Entry → SL tối thiểu (× ATR M15)",
+    ("checks", "dist_max_atr_h4"): "Giá cách vùng tối đa (× ATR H4)",
+    ("breakout", "max_chase_atr_m15"): "max_chase mặc định (× ATR M15)",
+    ("breakout", "first_pct"): "Vốn vào ngay ở ENTRY_VALID (%)",
+    ("breakout", "child_enabled"): "Tự sinh setup LPSY / LPS con",
+    ("breakout", "child_stop_atr_m15"): "Stop con: đỉnh/đáy nến trigger ± × ATR M15",
+    ("breakout", "child_hours"): "Setup con hết hạn sau (giờ)",
+    ("setup", "expiry_hours"): "expires_at mặc định = lúc tạo + (giờ)",
+    ("replan", "enabled"): "Bật phát hiện sự kiện",
+    ("replan", "pivot_bars"): "Swing H1: số nến mỗi bên",
+    ("replan", "tr_break_atr_h4"): "TR_BREAK: H1 đóng ngoài TR (× ATR H4)",
+    ("replan", "stale_dist_atr_h4"): "PLAN_STALE: mọi setup xa hơn (× ATR H4)",
+    ("replan", "swing_lookback_hours"): "NEW_H1_SWING: chỉ xét swing trong (giờ)",
+    ("replan", "webhook_url"): "replan_webhook (POST JSON, trống = tắt)",
+    ("replan", "webhook_cooldown_min"): "Webhook cooldown (phút / cặp)",
+    ("replan", "webhook_max_per_day"): "Webhook tối đa (lần / ngày / cặp)",
+    ("review", "horizon_hours"): "Mô phỏng SL/TP sau khớp tối đa (giờ)",
+}
+
+
+def _trend_sections(cfg: dict[str, Any]) -> str:
+    out = []
+    for section, title in TZ_SECTIONS.items():
+        cells = []
+        for (sec, key), (kind, _, _) in trend_zone.FIELDS.items():
+            if sec != section:
+                continue
+            value = (cfg.get(section) or {}).get(key)
+            attrs = f'data-tz-section="{_e(sec)}" data-tz-key="{_e(key)}" data-tz-kind="{_e(kind)}"'
+            label = _e(TZ_LABELS.get((sec, key), f"{sec}.{key}"))
+            if kind == "bool":
+                cells.append(f'<div class="end pad"><label class="check"><input type="checkbox" {attrs}'
+                             f'{" checked" if value else ""}> {label}</label></div>')
+            elif kind == "url":
+                cells.append(f'<div style="flex:2 1 320px"><label>{label}</label>'
+                             f'<input type="text" {attrs} value="{_e(value)}" placeholder="https://..."></div>')
+            else:
+                cells.append(f'<div><label>{label}</label><input type="number" step="any" {attrs} '
+                             f'value="{_e(value)}"></div>')
+        out.append(f'<label>{_e(title)}</label><div class="row">{"".join(cells)}</div>')
+    return "".join(out)
+
+
+def _replan_rows(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return '<tr><td colspan="6" class="small">Chưa có sự kiện nào trong 24h.</td></tr>'
+    out = []
+    for row in reversed(rows):
+        details = row.get("details") or {}
+        text = (details.get("reason") or details.get("label") or details.get("setup_code")
+                or (f'{details.get("kind")} {_num(details.get("price"))}' if row["code"] == "NEW_H1_SWING" else "")
+                or (f'{details.get("side")} · close {_num(details.get("close"))}'
+                    + (" · redraw_required" if details.get("redraw_required") else "")))
+        hook = row.get("webhook_error") or (row.get("webhook_at") and "đã gửi") or ""
+        out.append(f'<tr><td class="small">{_e(row.get("at"))}</td><td>{_e(row.get("symbol"))}</td>'
+                   f'<td><code>{_e(row.get("code"))}</code></td><td class="small">{_e(text)}</td>'
+                   f'<td class="small">{"lỗi: " + _e(row["notify_error"]) if row.get("notify_error") else ("đã gửi" if row.get("notified") else "")}</td>'
+                   f'<td class="small">{_e(hook)}</td></tr>')
     return "".join(out)
 
 
@@ -393,6 +499,9 @@ def render(view: dict[str, Any], *, action_path: str, admin_path: str, schedules
         "__OVERRIDE_SYMBOLS__": _js(override_symbols),
         # TM - #OFF-PLAN - Canh bao lenh ngoai ke hoach
         **_off_plan_parts(view.get("off_plan") or {}),
+        # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+        "__TZ_SECTIONS__": _trend_sections(view.get("trend_zone") or trend_zone.merge_cfg({})),
+        "__TZ_EVENTS__": _replan_rows(view.get("replan_recent") or []),
     }
     page = PAGE
     for needle, value in replacements.items():

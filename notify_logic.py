@@ -34,6 +34,8 @@ CATEGORIES: dict[str, tuple[str, str, str, str]] = {
     "BIAS_SAVED": ("low", "🧭", "BIAS SAVED", "save_bias"),
     "SYSTEM_ERROR": ("high", "❌", "SYSTEM ERROR", "fetcher, API sàn, gửi tin lỗi"),
     "SYSTEM_NOTICE": ("info", "ℹ️", "SYSTEM", "nhắc việc hệ thống (PLAN_MISSING)"),
+    # TM - #TREND-ZONE - Su kien can phan tich lai (NEW_H1_SWING, TR_BREAK, PLAN_STALE, SETUP_DONE)
+    "REPLAN": ("info", "🔁", "REPLAN", "#TREND-ZONE — cần phân tích lại theo sự kiện"),
 }
 # Loai chi dung noi bo: khong co trong ma tran route
 EXTRA = {TEST: ("critical", "🧪", "TEST", "tin thử"), DIGEST: ("low", "🗂", "TÓM TẮT", "tin tổng hợp")}

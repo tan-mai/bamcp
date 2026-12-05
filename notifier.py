@@ -709,6 +709,8 @@ def _head(icon: str, setup: dict[str, Any], label: str, candle_ms: int | None,
 
 # TM - #ENTRY-HTF - Tin can ra quyet dinh thi kem huong khung lon va nhan setup nguoc
 HTF_EVENTS = ("IN_ZONE", "TRIGGERED", "ENTRY_VALID", "MISSED", "BLOCKED")
+# TM - #TREND-ZONE - trigger breakout -> ten setup con
+BREAKOUT_CHILD_NAMES = {"sow": "LPSY", "sos": "LPS"}
 
 # TM - #NOTIFY-CHANNEL - Tách kênh thông báo theo cặp
 # event setup -> (category, severity rieng hoac None = mac dinh cua category, nhan dong dau, emoji)
@@ -726,6 +728,8 @@ SETUP_ROUTES: dict[str, tuple[str, str | None, str, str]] = {
     "CANCELLED": ("SETUP_INVALIDATED", None, "SETUP CANCELLED", "🗑"),
     "PRUNED": ("SETUP_INVALIDATED", None, "SETUP PRUNED", "✂️"),
     "BRANCH_CONFLICT": ("SETUP_INVALIDATED", "high", "BRANCH CONFLICT", "⚠️"),
+    # TM - #TREND-ZONE - SOW/SOS trigger -> da tao setup LPSY/LPS con
+    "CHILD_SETUP": ("ENTRY_TRIGGERED", None, "CHILD SETUP", "🧩"),
 }
 
 
@@ -734,7 +738,26 @@ def _htf_lines(setup: dict[str, Any]) -> list[str]:
     if not text:
         return []
     counter = entry_logic.htf_counter(setup["direction"], setup.get("htf"))
-    return ([f"⚠️ NGƯỢC {', '.join(counter)}"] if counter else []) + [f"Khung lớn: {text}"]
+    lines = ([f"⚠️ NGƯỢC {', '.join(counter)}"] if counter else []) + [f"Khung lớn: {text}"]
+    # TM - #TREND-ZONE - Setup nguoc cong HTF duoc nhan nho TR co SOS/JAC/SOW confirmed: gioi han von
+    if setup.get("counter_htf"):
+        cap = setup.get("capital_cap_pct")
+        lines.insert(0, "⚠️ NGƯỢC HTF (TR đã confirmed pha D)" + (f" — vốn tối đa {cap:g}% hạn mức" if cap else ""))
+    return lines
+
+
+# TM - #TREND-ZONE - Chia tang entry
+def _ladder_line(setup: dict[str, Any]) -> str | None:
+    if not setup.get("ladder_id"):
+        return None
+    info = setup.get("ladder_info") or {}
+    total = info.get("n") or "?"
+    text = f"Tầng {setup.get('tier')}/{total}"
+    if info.get("waiting") is not None:
+        text += f" – còn {info['waiting']} tầng chờ"
+    if setup.get("capital_pct"):
+        text += f" · vốn {float(setup['capital_pct']):g}%"
+    return text + f" · ladder {setup['ladder_id']}"
 
 
 def setup_alert(setup: dict[str, Any], event: dict[str, Any], tz: ZoneInfo,
@@ -772,13 +795,23 @@ def setup_alert(setup: dict[str, Any], event: dict[str, Any], tz: ZoneInfo,
         rr_now = check.get("rr")
         ok = "✅" if check.get("would_pass") else "❌"
         quota = f" · quota {check['quota']}" if check.get("quota") else ""
+        # TM - #TREND-ZONE - max_chase theo ATR(M15) cua SOW/SOS va phan von vao ngay
+        source = " · ATR M15" if details.get("max_chase_src") == "atr_m15" else ""
         lines = [_head("🟢", setup, "ENTRY_VALID", candle, tz), _trigger_line(state.get("trigger")),
                  _confirm_line(setup, state),
                  f"Giá {_num(price)} · entry {_num(entry)} ({_signed(chase)}, max_chase "
-                 f"{_num(details.get('max_chase'))}) · còn {max(0, left)} nến",
+                 f"{_num(details.get('max_chase'))}{source}) · còn {max(0, left)} nến",
                  f"SL {_num(stop)} · TP {_num(target)} · R:R {rr:.1f}" + (
                      f" (tại giá {rr_now:g})" if rr_now is not None else ""),
                  f"check_trade: {ok}{quota}"]
+        split = details.get("split")
+        if split:
+            child = state.get("child_code")
+            rest = BREAKOUT_CHILD_NAMES.get(setup.get("trigger_type"), "retest")
+            lines.append(f"Vào {float(split['first_pct']):g}% vốn · {float(split['rest_pct']):g}% còn lại chờ "
+                         f"{rest} con" + (f" {child}" if child else ""))
+        if _ladder_line(setup):
+            lines.append(_ladder_line(setup))
     elif name == "MISSED":
         eff = float(details.get("max_chase") or 0)
         lines = ["⛔ MISSED — không đuổi",
@@ -799,14 +832,42 @@ def setup_alert(setup: dict[str, Any], event: dict[str, Any], tz: ZoneInfo,
         how = (f"vị thế OKX {pos.get('side')} {_num(pos.get('size'))} @ {_num(pos.get('entry_price'))}"
                if pos else f"log_trade #{details.get('trade_id')}")
         lines = [f"✅ {setup['code']} · {setup['direction'].upper()} · FILLED", f"Khớp: {how}", plan]
+        # TM - #TREND-ZONE - "Tang x/3 – con y tang cho"
+        if _ladder_line(setup):
+            lines.append(_ladder_line(setup))
     elif name == "INVALIDATED":
         m15 = (f" · M15 đóng {_num(details.get('m15_close'))}"
                if details.get("m15_filter") else "")
-        lines = [_head("❌", setup, "INVALIDATED", candle, tz),
-                 f"Đóng {_num(price)} quá invalidate_level {_num(details.get('invalidate_level'))}{m15}"]
+        # TM - #TREND-ZONE - Huy day chuyen trong ladder / tang da trigger cham stop
+        if details.get("reason") == "ladder stop":
+            lines = [f"❌ {setup['code']} · {setup['direction'].upper()} · INVALIDATED (ladder stop)",
+                     f"Tầng {details.get('by_tier')} ({details.get('by_code')}) {details.get('cause') or 'chạm stop'}"
+                     f" — huỷ tầng {setup.get('tier')} đang chờ của ladder {details.get('ladder_id')}"]
+        elif details.get("reason") == "chạm stop":
+            lines = [_head("❌", setup, "INVALIDATED", candle, tz),
+                     f"Tầng {setup.get('tier')} đã trigger, giá chạm stop {_num(details.get('stop'))}"]
+        else:
+            lines = [_head("❌", setup, "INVALIDATED", candle, tz),
+                     f"Đóng {_num(price)} quá invalidate_level {_num(details.get('invalidate_level'))}{m15}"]
     elif name == "EXPIRED":
         lines = [f"⏱ {setup['code']} · {setup['direction'].upper()} · EXPIRED",
-                 f"Hết hạn lúc {_when(setup['expires_at'], tz)}"]
+                 # TM - #TREND-ZONE - Setup con het han khi gia cham target cua cha
+                 f"Giá chạm target {_num(details.get('target'))} của setup cha {details.get('parent_code')}"
+                 if details.get("parent_code") else f"Hết hạn lúc {_when(setup['expires_at'], tz)}"]
+    # TM - #TREND-ZONE - SOW/SOS trigger -> da tao (hoac khong tao duoc) setup LPSY/LPS con
+    elif name == "CHILD_SETUP":
+        kind = str(details.get("trigger_type") or setup.get("trigger_type") or "").upper()
+        rest = BREAKOUT_CHILD_NAMES.get(setup.get("trigger_type"), "LPSY/LPS")
+        if details.get("child_code"):
+            lines = [f"🧩 {setup['code']} · {kind} trigger → đã tạo {rest} con {details.get('child_label') or ''}".rstrip(),
+                     f"Mã {details['child_code']} · vùng {_num(details.get('zone_low'))}–{_num(details.get('zone_high'))}"
+                     f" · entry {_num(details.get('entry'))} · SL {_num(details.get('stop'))}"
+                     f" · TP {_num(details.get('target'))}",
+                     f"Vốn {_num(details.get('capital_pct'))}% · hết hạn {_when(details.get('expires_at'), tz)}"
+                     " hoặc khi giá chạm TP"]
+        else:
+            lines = [f"🧩 {setup['code']} · {kind} trigger → không tạo được {rest} con",
+                     f"Lý do: {details.get('error') or '—'}"]
     elif name == "CANCELLED":
         lines = [f"🗑 {setup['code']} · {setup['direction'].upper()} · CANCELLED",
                  f"Lý do: {details.get('reason') or '—'}"]
@@ -882,3 +943,44 @@ def system_alert(event: str, details: dict[str, Any], tz: ZoneInfo) -> Alert:
     else:
         text = f"{event}: {details}"
     return Alert(text, title=route.pop("title", event), meta={"event": event}, **route)
+
+
+# TM - #TREND-ZONE - "Can phan tich lai {SYM}: {ma} ..." - mot tin cho moi su kien moi cua cap trong lan quet
+REPLAN_ICONS = {"NEW_H1_SWING": "🔀", "TR_BREAK": "💥", "PLAN_STALE": "🕸", "SETUP_DONE": "🏁"}
+
+
+def _replan_row(code: str, details: dict[str, Any], tz: ZoneInfo) -> str:
+    icon = REPLAN_ICONS.get(code, "•")
+    if code == "NEW_H1_SWING":
+        kind = "đỉnh" if details.get("kind") == "high" else "đáy"
+        return (f"{icon} NEW_H1_SWING — {kind} H1 {_num(details.get('price'))} ({_when(details.get('t'), tz)}), "
+                f"xác nhận sau save_bias")
+    if code == "TR_BREAK":
+        side = "trên" if details.get("side") == "up" else "dưới"
+        text = (f"{icon} TR_BREAK — H1 đóng {_num(details.get('close'))} {side} TR "
+                f"{_num(details.get('tr_low'))}–{_num(details.get('tr_high'))} ({details.get('distance_atr')}× ATR H4)")
+        if details.get("redraw_required"):
+            swing = details.get("swing") or {}
+            text += (f"\n   redraw_required: swing H1 {_num(swing.get('price'))} ngoài TR → vẽ lại TR ngay "
+                     f"(cho phép TR khung 1h ≥ {(details.get('rebuild') or {}).get('min_bars', 48)} nến H1)")
+        return text
+    if code == "PLAN_STALE":
+        return f"{icon} PLAN_STALE — {details.get('reason')}"
+    if code == "SETUP_DONE":
+        return (f"{icon} SETUP_DONE — {details.get('label') or details.get('setup_code')} → {details.get('status')}"
+                + (f" ({details['reason']})" if details.get("reason") else ""))
+    return f"{icon} {code}"
+
+
+def replan_alert(symbol: str, rows: list[dict[str, Any]], tz: ZoneInfo, *, link: str | None = None) -> Alert:
+    codes = list(dict.fromkeys(r["code"] for r in rows))
+    lines = [f"🔁 Cần phân tích lại {symbol}: {', '.join(codes)}"]
+    lines += [_replan_row(r["code"], r.get("details") or {}, tz) for r in rows]
+    lines.append("Gọi get_replan_events(symbol) rồi phân tích lại theo quy trình.")
+    if link:
+        lines.append(f"📊 Dashboard: {link}")
+    severity = "high" if any(r["code"] == "TR_BREAK" for r in rows) else None
+    return Alert("\n".join(lines), title=f"Cần phân tích lại {symbol}: {', '.join(codes)}",
+                 meta={"event": "REPLAN", "ids": [r.get("id") for r in rows]}, symbol=symbol, category="REPLAN",
+                 severity=severity, label="REPLAN", icon="🔁",
+                 dedupe_ref=",".join(str(r.get("id")) for r in rows))

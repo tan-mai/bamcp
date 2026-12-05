@@ -134,6 +134,12 @@ body.dash { overflow-x: clip; }
 .pane-grid > .panel { margin: 0; }
 .setup-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 8px; }
 .setup-grid .setup { margin: 0; }
+/* TM - #TREND-ZONE - Nhom tang entry cung ladder_id: chiem ca hang luoi, cac tang xep canh nhau */
+.ladder-group { grid-column: 1 / -1; border: 1px dashed var(--line); border-radius: 12px; padding: 8px; min-width: 0; }
+.ladder-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 8px; font-size: 13px; }
+.ladder-sub { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.ladder-tiers { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 8px; }
+.ladder-tiers .setup { margin: 0; }
 .pager { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 12.5px; }
 
 /* The setup */

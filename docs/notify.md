@@ -46,6 +46,7 @@ Mức độ: `low < info < high < critical`.
 | `BIAS_SAVED` | Dành sẵn cho save_bias | low |
 | `SYSTEM_ERROR` | `FETCHER_STALE`, kênh thông báo lỗi liên tục | high |
 | `SYSTEM_NOTICE` | `PLAN_MISSING` | info |
+| `REPLAN` | Cần phân tích lại: `NEW_H1_SWING`, `TR_BREAK`, `PLAN_STALE`, `SETUP_DONE` ([chi tiết](setups.md#phân-tích-lại-theo-sự-kiện)) | info (`TR_BREAK`: high) |
 
 Hiện ORB và `save_bias` chưa gửi tin nào. Hai loại `ORB_SIGNAL` và `BIAS_SAVED` có sẵn trong bảng route để dùng sau.
 

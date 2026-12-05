@@ -19,7 +19,15 @@ SETUP_FIELDS = ("id", "code", "symbol", "bias_date", "direction", "status", "zon
                 # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR
                 "tr_id", "event_ref", "expects", "phase",
                 # TM - #TR-BRANCH - Nhanh kich ban TR
-                "branch", "entry_event", "ref_event", "label")
+                "branch", "entry_event", "ref_event", "label",
+                # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+                "counter_htf", "capital_cap_pct", "atr_h4", "atr_h1", "atr_m15", "dist_atr_h4", "dist_pct",
+                "ladder_id", "tier", "capital_pct", "parent_code")
+# TM - #TREND-ZONE - Cot moi ghi kem INSERT (thu tu = thu tu tham so)
+TREND_FIELDS = ("counter_htf", "capital_cap_pct", "atr_h4", "atr_h1", "atr_m15", "dist_atr_h4", "dist_pct",
+                "ladder_id", "tier", "capital_pct", "parent_code")
+REPLAN_FIELDS = ("id", "symbol", "code", "at", "dedupe_key", "details", "notified", "notify_error",
+                 "webhook_at", "webhook_error")
 EVENT_FIELDS = ("id", "setup_id", "at", "event", "from_status", "to_status", "tf",
                 "candle_open_time", "price", "details", "notified", "notify_error")
 
@@ -45,6 +53,15 @@ def _setup(row: Any) -> dict[str, Any]:
     out["m15_filter"] = bool(out["m15_filter"])
     # TM - #DASHBOARD - Setup dashboard
     out["invalidate_after_confirm"] = bool(out["invalidate_after_confirm"])
+    # TM - #TREND-ZONE - NULL (setup luu truoc ticket) giu None: chua tung qua cong HTF
+    out["counter_htf"] = None if out["counter_htf"] is None else bool(out["counter_htf"])
+    return out
+
+
+def _replan(row: Any) -> dict[str, Any]:
+    out = {k: row[k] for k in REPLAN_FIELDS}
+    out["details"] = _loads(out["details"]) or {}
+    out["notified"] = bool(out["notified"])
     return out
 
 
@@ -100,9 +117,9 @@ class SetupStore:
                 "target, max_chase, invalidate_level, m15_filter, expires_at, tr_high, tr_low, "
                 "tr_since, state_data, note, created_by, created_at, updated_at, htf, "
                 "invalidate_after_confirm, tr_id, event_ref, expects, phase, branch, entry_event, "
-                "ref_event, label) VALUES "
+                f"ref_event, label, {', '.join(TREND_FIELDS)}) VALUES "
                 "(?, ?, ?, ?, ?, 'WAITING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, ?, ?, ?, ?, ?, ?)",
+                f"?, ?, ?, ?, ?, ?, ?, ?{', ?' * len(TREND_FIELDS)})",
                 (sid, code, symbol.upper(), clean["bias_date"], clean["direction"],
                  clean["zone_low"], clean["zone_high"], clean["trigger_type"],
                  json.dumps(clean["trigger_params"]) if clean["trigger_params"] else None,
@@ -115,7 +132,10 @@ class SetupStore:
                  # TM - #WYCKOFF-TR - Wyckoff phases and events on locked TR
                  clean.get("tr_id"), clean.get("event_ref"), clean.get("expects"), clean.get("phase"),
                  # TM - #TR-BRANCH - Nhanh kich ban TR
-                 clean.get("branch"), clean.get("entry_event"), clean.get("ref_event"), clean.get("label")))
+                 clean.get("branch"), clean.get("entry_event"), clean.get("ref_event"), clean.get("label"),
+                 # TM - #TREND-ZONE - Lọc xu hướng & vùng entry động
+                 *[(None if clean.get(k) is None else int(bool(clean[k]))) if k == "counter_htf" else clean.get(k)
+                   for k in TREND_FIELDS]))
             conn.execute(
                 "INSERT INTO setup_events (setup_id, at, event, from_status, to_status, details) "
                 "VALUES (?, ?, 'CREATED', NULL, 'WAITING', ?)",
@@ -162,6 +182,89 @@ class SetupStore:
             rows = conn.execute("SELECT * FROM setups WHERE tr_id = ? ORDER BY created_at, code",
                                 (tr_id,)).fetchall()
         return [_setup(r) for r in rows]
+
+    # TM - #TREND-ZONE - Chia tang entry: moi tang cung ladder_id (ca tang da ket thuc)
+    def ladder(self, ladder_id: str) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM setups WHERE ladder_id = ? ORDER BY tier, created_at",
+                                (ladder_id,)).fetchall()
+        return [_setup(r) for r in rows]
+
+    def last_created(self, symbol: str) -> int | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT MAX(created_at) FROM setups WHERE symbol = ?", (symbol.upper(),)).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
+    def set_zone(self, setup: dict[str, Any], zone_low: float, zone_high: float, label: str | None,
+                 state: dict[str, Any], details: dict[str, Any]) -> int | None:
+        """Thu hep vung setup con (nen H1 hoi). Chi khi trang thai chua doi tu luc doc."""
+        now = self.now_ms()
+        with self._conn() as conn, conn:
+            cur = conn.execute(
+                "UPDATE setups SET zone_low = ?, zone_high = ?, label = COALESCE(?, label), state_data = ?, "
+                "updated_at = ? WHERE id = ? AND status = ?",
+                (zone_low, zone_high, label, json.dumps(state, default=str), now, setup["id"], setup["status"]))
+            if not cur.rowcount:
+                return None
+            cur = conn.execute(
+                "INSERT INTO setup_events (setup_id, at, event, from_status, to_status, details) "
+                "VALUES (?, ?, 'ZONE_ADJUSTED', ?, ?, ?)",
+                (setup["id"], now, setup["status"], setup["status"], json.dumps(details, default=str)))
+            return int(cur.lastrowid)
+
+    # TM - #TREND-ZONE - Su kien can phan tich lai (dedupe_key: moi su kien chi ghi mot lan)
+    def add_replan(self, symbol: str, code: str, key: str, details: dict[str, Any], at: int) -> int | None:
+        with self._conn() as conn, conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO replan_events (symbol, code, at, dedupe_key, details) VALUES (?, ?, ?, ?, ?)",
+                (symbol.upper(), code, int(at), key, json.dumps(details, default=str)))
+            return int(cur.lastrowid) if cur.rowcount else None
+
+    def replan_events(self, *, symbol: str | None = None, since: int | None = None,
+                      ids: list[int] | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        sql, where, params = "SELECT * FROM replan_events", [], []
+        if symbol:
+            where.append("symbol = ?")
+            params.append(symbol.upper())
+        if since is not None:
+            where.append("at >= ?")
+            params.append(int(since))
+        if ids is not None:
+            if not ids:
+                return []
+            where.append(f"id IN ({', '.join('?' for _ in ids)})")
+            params.extend(int(i) for i in ids)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [_replan(r) for r in rows[::-1]]
+
+    def mark_replan(self, ids: list[int], *, notify_error: str | None = None, notified: bool | None = None,
+                    webhook_at: int | None = None, webhook_error: str | None = None) -> None:
+        if not ids:
+            return
+        sets, params = [], []
+        if notified is not None:
+            sets += ["notified = ?", "notify_error = ?"]
+            params += [int(notified), notify_error]
+        if webhook_at is not None:
+            sets += ["webhook_at = ?", "webhook_error = ?"]
+            params += [int(webhook_at), webhook_error]
+        if not sets:
+            return
+        with self._conn() as conn, conn:
+            conn.execute(f"UPDATE replan_events SET {', '.join(sets)} WHERE id IN ({', '.join('?' for _ in ids)})",
+                         [*params, *map(int, ids)])
+
+    def replan_webhooks(self, symbol: str, since: int) -> list[int]:
+        """Cac lan goi webhook (moc webhook_at, ke ca loi) cua cap tu since."""
+        with self._conn() as conn:
+            rows = conn.execute("SELECT DISTINCT webhook_at FROM replan_events WHERE symbol = ? AND webhook_at >= ? "
+                                "ORDER BY webhook_at", (symbol.upper(), int(since))).fetchall()
+        return [int(r[0]) for r in rows]
 
     def prune(self, setup: dict[str, Any], reason: str, details: dict[str, Any]) -> int | None:
         """Sang PRUNED (terminal) chi khi trang thai chua doi tu luc doc: watcher co the vua chuyen setup

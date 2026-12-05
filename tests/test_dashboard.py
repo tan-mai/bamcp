@@ -829,7 +829,8 @@ def event(name, **kw):
 
 
 class AutoOutcomeTest(unittest.TestCase):
-    setup_row = {"status": "EXPIRED", "direction": "long", "stop": 95.0, "target": 110.0}
+    # TM - #TREND-ZONE - can entry: chi tinh SL/TP sau khi co khop (that hoac gia dinh)
+    setup_row = {"status": "EXPIRED", "direction": "long", "entry": 100.0, "stop": 95.0, "target": 110.0}
 
     def bars(self, *rows):
         return [{"open_time": t, "close_time": t + M5 - 1, "high": h, "low": low} for t, h, low in rows]
@@ -853,16 +854,23 @@ class AutoOutcomeTest(unittest.TestCase):
         self.assertEqual(self.outcome(rows, direction="short", stop=110.0, target=90.0), "tp_hit")
 
     def test_trigger_candle_itself_not_counted(self):
-        self.assertIsNone(self.outcome(self.bars((0, 200, 1))))
+        # TM - #TREND-ZONE - nen trigger khong phai khop, khong co nen sau -> chua tung khop = missed
+        self.assertEqual(self.outcome(self.bars((0, 200, 1))), "missed")
 
     def test_filled_waits_for_tp_or_sl(self):
         self.assertIsNone(self.outcome(self.bars((M5, 100, 96)), status="FILLED"))
         self.assertEqual(self.outcome(self.bars((M5, 100, 96), (2 * M5, 111, 96)), status="FILLED"), "tp_hit")
 
-    def test_stops_at_terminal_event(self):
+    def test_filled_assumed_then_invalidated_keeps_simulating(self):
+        # TM - #TREND-ZONE - da khop gia dinh (nen M5 cham entry) roi INVALIDATED: chay tiep toi SL/TP
         history = [event("TRIGGERED", candle_open_time=0), event("INVALIDATED", at=2 * M5)]
-        rows = self.bars((M5, 100, 96), (2 * M5, 111, 96))
-        self.assertEqual(self.outcome(rows, status="INVALIDATED", events=history), "invalidated")
+        rows = self.bars((M5, 100, 96), (2 * M5, 101, 97), (3 * M5, 111, 96))
+        self.assertEqual(self.outcome(rows, status="INVALIDATED", events=history), "tp_hit")
+
+    def test_invalidated_without_fill_is_missed(self):
+        history = [event("TRIGGERED", candle_open_time=0), event("INVALIDATED", at=2 * M5)]
+        rows = self.bars((M5, 112, 101), (3 * M5, 120, 101))
+        self.assertEqual(self.outcome(rows, status="INVALIDATED", events=history), "missed")
 
     def test_never_triggered(self):
         self.assertEqual(self.outcome([], status="INVALIDATED", events=[event("INVALIDATED", at=5)]), "invalidated")
@@ -876,7 +884,34 @@ class AutoOutcomeTest(unittest.TestCase):
 
     def test_missed_without_hit(self):
         history = [event("TRIGGERED", candle_open_time=0), event("MISSED"), event("EXPIRED", at=10 ** 9)]
-        self.assertEqual(self.outcome(self.bars((M5, 100, 96)), events=history), "missed")
+        self.assertEqual(self.outcome(self.bars((M5, 105, 101)), events=history), "missed")
+
+    # TM - #TREND-ZONE - Muc 6.1
+    def test_missed_even_when_target_hit(self):
+        """Nen trigger dong vuot max_chase, gia khong quay lai entry -> missed du gia cham target."""
+        history = [event("TRIGGERED", candle_open_time=0), event("MISSED"), event("EXPIRED", at=10 ** 9)]
+        self.assertEqual(self.outcome(self.bars((M5, 111, 101)), events=history), "missed")
+
+    def test_entry_valid_fills_at_close_and_counts_from_next_bar(self):
+        history = [event("TRIGGERED", candle_open_time=0), event("CONFIRMED"),
+                   event("ENTRY_VALID", candle_open_time=0, price=101.0), event("EXPIRED", at=10 ** 9)]
+        outcome, meta = logic.auto_review({**self.setup_row}, history, self.bars((0, 200, 1), (M5, 111, 99)))
+        self.assertEqual(outcome, "tp_hit", "nen trigger (cham ca SL lan TP) khong tinh sau khi da khop o gia dong")
+        self.assertEqual(meta["fill"], {"t": 0, "price": 101.0, "source": "entry_valid"})
+
+    def test_open_timeout_after_horizon(self):
+        history = [event("TRIGGERED", candle_open_time=0), event("EXPIRED", at=2 * M5)]
+        rows = self.bars((M5, 100, 99), (2 * M5, 101, 99))
+        self.assertIsNone(self.outcome(rows), "chua du 72h: tinh lai sau")
+        horizon = 72 * 12 * M5
+        rows += self.bars((M5 + horizon, 101, 99))
+        self.assertEqual(self.outcome(rows), "open_timeout")
+
+    def test_direction_accuracy_meta_counts_target_after_sl(self):
+        history = [event("TRIGGERED", candle_open_time=0), event("EXPIRED", at=2 * M5)]
+        outcome, meta = logic.auto_review(self.setup_row, history, self.bars((M5, 100, 94), (2 * M5, 111, 99)))
+        self.assertEqual(outcome, "sl_hit")
+        self.assertTrue(meta["target_72h"], "gia cham target trong 72h, ke ca sau SL")
 
     def test_open_filled_without_trigger_counts_from_fill(self):
         history = [event("FILLED", at=2 * M5)]
