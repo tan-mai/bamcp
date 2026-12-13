@@ -7213,6 +7213,26 @@ async def test_notification(symbol: str = "", category: str = "TEST") -> dict[st
             "channels_used": [c["name"] for c in result.get("channels") or [] if c["status"] in ("SENT", "FALLBACK")]}
 
 
+# TM - #WEEKLY-REVIEW - Weekly review report
+@_tool_with_reasons()
+async def send_report(title: str, text: str, symbol: str = "BTCUSDT",
+                      category: str = "WEEKLY_REVIEW") -> dict[str, Any]:
+    """Gui mot ban bao cao tu soan (vd tong ket tuan) qua notify hub vao kenh cua cap.
+
+    Di dung thu tu route nhu tin thuong (symbol+category -> symbol+* -> *+category -> kenh mac dinh).
+    Chi nhan category loai REPORT (hien chi WEEKLY_REVIEW); loai khac bi tu choi de khong gia duoc tin
+    ENTRY / OFF_PLAN. Khong dedupe / gom tin / gio yen lang. Telegram toi da 4096 ky tu nen tin dai duoc
+    tach theo dong va danh so (1/2, 2/2). Ghi notify_log nhu tin thuong. Token khong lo trong ket qua.
+    """
+    sym = _resolve_symbol(symbol) if str(symbol or "").strip() not in ("", notify_logic.WILDCARD) else "*"
+    result = await NOTIFY_HUB.send_report(sym, category, title, text)
+    names = [c["name"] for c in result.get("channels") or [] if c["status"] in ("SENT", "FALLBACK")]
+    return {"status": result["status"], "symbol": sym, "category": notify_logic.norm_category(category),
+            "channel_name": ", ".join(names) or None, "route": result.get("route"),
+            "message_count": result.get("message_count", 0), "message_total": result.get("message_total"),
+            "error": result.get("error")}
+
+
 @_tool_with_reasons()
 def get_notify_log(symbol: str = "", status: str = "", limit: int = 50) -> dict[str, Any]:
     """Tra cuu tin da gui / loc / gom / loi trong notify_log (giu notify.log_retention_days ngay).

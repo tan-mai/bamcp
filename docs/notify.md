@@ -124,6 +124,7 @@ Trang `/admin/alerts` chỉ còn một ô tóm tắt kèm link sang trang này. 
 |---|---|
 | `get_notify_config` | Kênh (đã che bí mật), route, cài đặt chung, bảng loại tin, thứ tự chọn route |
 | `test_notification(symbol, category="TEST")` | Gửi tin thử qua đúng route sẽ chọn, trả về kênh đã dùng (`channels_used`, `route`). Không thử lại, không fallback |
+| `send_report(title, text, symbol="BTCUSDT", category="WEEKLY_REVIEW")` | #WEEKLY-REVIEW: gửi bản báo cáo tự soạn qua đúng route thường. Chỉ nhận category loại REPORT (`WEEKLY_REVIEW`), không dedupe/gom tin/giờ yên lặng; tin dài tách theo dòng và đánh số (1/2, 2/2). Trả `status`, `channel_name`, `message_count`, `error` |
 | `get_notify_log(symbol, status, limit=50)` | Tra tin đã gửi, bị lọc, bị gom, lỗi |
 | `get_today_status` | Thêm khối `notifications` {`by_symbol`: {cặp: {sent, filtered, deduped, digested, fallback, failed}}, `totals`} |
 

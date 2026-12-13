@@ -84,6 +84,7 @@ Chi tiết ở [notify.md](notify.md).
 |---|---|
 | `get_notify_config` | Kênh (đã che token/webhook), route theo cặp × loại tin, cài đặt chung |
 | `test_notification` | Gửi tin thử qua đúng route sẽ chọn cho `(symbol, category)`, trả về kênh đã dùng |
+| `send_report` | Gửi báo cáo tự soạn (loại `WEEKLY_REVIEW`) qua route thường, tách tin > 4096 ký tự |
 | `get_notify_log` | Tra `notify_log` theo cặp và trạng thái (`SENT`, `FILTERED`, `DEDUPED`, `DIGESTED`, `FAILED`, `FALLBACK`) |
 
 `get_today_status` có thêm khối `notifications`: số tin trong ngày theo từng cặp.

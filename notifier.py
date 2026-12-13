@@ -31,6 +31,7 @@ DISCORD_EMBED_LIMIT = 4096
 TELEGRAM_LIMIT = 4096
 TELEGRAM_BODY = 3600          # cat than tin TRUOC khi escape HTML de khong cat giua the / entity
 DISCORD_PREFIXES = nl.DISCORD_PREFIXES
+TELEGRAM_REPORT_CHUNK = 3400  # TM - #WEEKLY-REVIEW - Weekly review report: do sau escape HTML, chua tinh dong dau
 CHANNEL_GAP_MS = 1_000        # toi da 1 tin/giay/kenh
 GROUP_LIMIT = 20              # toi da 20 tin/phut/nhom Telegram (cac topic chung mot chat_id)
 GROUP_WINDOW_MS = 60_000
@@ -338,18 +339,18 @@ class Hub:
     async def send(self, symbol: str, category: str, severity: str | None = None, title: str = "", body: str = "",
                    dedupe_ref: Any = None, embed_fields: list[dict[str, Any]] | None = None, *,
                    label: str | None = None, icon: str | None = None, retry: bool = True,
-                   fallback: bool = True) -> dict[str, Any]:
+                   fallback: bool = True, no_digest: bool = False) -> dict[str, Any]:
         """Khong bao gio raise. Tra {status, error, route_level, route, channels: [...]}."""
         try:
             return await self._send(symbol, category, severity, title, body, dedupe_ref, embed_fields,
-                                    label=label, icon=icon, retry=retry, fallback=fallback)
+                                    label=label, icon=icon, retry=retry, fallback=fallback, no_digest=no_digest)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             print(f"BAMCP notify loi ({symbol} {category}): {error}", file=sys.stderr)
             return {"status": "FAILED", "error": error, "route_level": None, "route": None, "channels": []}
 
     async def _send(self, symbol, category, severity, title, body, dedupe_ref, embed_fields, *, label, icon,
-                    retry, fallback) -> dict[str, Any]:
+                    retry, fallback, no_digest=False) -> dict[str, Any]:
         cfg = self.cfg()
         msg = self._message(cfg, symbol, category, severity, title, body, dedupe_ref, embed_fields, label, icon)
         channels = {c["id"]: c for c in self.store.channels()}
@@ -393,10 +394,12 @@ class Hub:
                 return self._result(level, rows)
             self._dedupe[msg.dedupe_key] = (msg.at, nl.rank(msg.severity))
         tz = self.display_tz(cfg)
-        quiet = None if msg.severity == "critical" else nl.quiet_end(cfg["quiet_hours"], msg.at, tz)
+        quiet = None if msg.severity == "critical" or no_digest else nl.quiet_end(cfg["quiet_hours"], msg.at, tz)
         lowish = msg.severity == "low" or (msg.severity == "info" and cfg["digest_include_info"])
         now_targets = []
         for channel, digest in targets:
+            # TM - #WEEKLY-REVIEW - Weekly review report: khong gom tin / gio yen lang
+            digest = digest and not no_digest
             if quiet is not None or (digest and lowish):
                 due = quiet if quiet is not None else nl.digest_due(msg.at, cfg["digest_minutes"])
                 self._queue_digest(channel, msg, due)
@@ -594,6 +597,41 @@ class Hub:
         return await self.send(sym, cat, None, f"Tin thử route {sym} + {cat}",
                                "Tin thử từ test_notification — kiểm tra đường route.", label=label, icon="🧪",
                                retry=False, fallback=False)
+
+    # TM - #WEEKLY-REVIEW - Weekly review report
+    async def send_report(self, symbol: str, category: str, title: str, text: str) -> dict[str, Any]:
+        """Gui tin bao cao dai qua dung route thuong. Tach theo dong (<= ~3400 ky tu sau escape), danh so (i/n),
+        khong dedupe / digest / gio yen lang. Khong raise."""
+        try:
+            cat = nl.norm_category(category)
+            if cat not in nl.REPORT_CATEGORIES:
+                raise ValueError(f"category phai la mot trong {list(nl.REPORT_CATEGORIES)}, nhan duoc {cat}")
+            sym = nl.norm_symbol(symbol)
+            title = str(title or "").strip()
+            body = str(text or "").strip()
+            if not body:
+                raise ValueError("text khong duoc de trong")
+            full = f"{title}\n\n{body}" if title else body
+            parts = nl.split_report(full, TELEGRAM_REPORT_CHUNK, html.escape)
+        except Exception as exc:
+            return {"status": "FAILED", "error": f"{type(exc).__name__}: {exc}", "route": None, "channels": [],
+                    "message_count": 0}
+        label = nl.info(cat)[2]
+        rows: list[dict[str, Any]] = []
+        errors: list[str] = []
+        sent = 0
+        for i, part in enumerate(parts, start=1):
+            tag = f"{label} ({i}/{len(parts)})" if len(parts) > 1 else label
+            res = await self.send(sym, cat, None, title, part, None, None, label=tag, no_digest=True)
+            rows = res.get("channels") or rows
+            if res["status"] in ("SENT", "FALLBACK"):
+                sent += 1
+            else:
+                errors.append(f"{i}/{len(parts)}: {res.get('error') or res['status']}")
+                break
+        status = "SENT" if sent == len(parts) else ("FAILED" if not sent else "PARTIAL")
+        return {"status": status, "error": "; ".join(errors) or None, "route": res.get("route"),
+                "channels": rows, "message_count": sent, "message_total": len(parts)}
 
     # ---------------------------------------------------------- vong doi
 

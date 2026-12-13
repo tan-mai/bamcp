@@ -36,7 +36,37 @@ CATEGORIES: dict[str, tuple[str, str, str, str]] = {
     "SYSTEM_NOTICE": ("info", "ℹ️", "SYSTEM", "nhắc việc hệ thống (PLAN_MISSING)"),
     # TM - #TREND-ZONE - Su kien can phan tich lai (NEW_H1_SWING, TR_BREAK, PLAN_STALE, SETUP_DONE)
     "REPLAN": ("info", "🔁", "REPLAN", "#TREND-ZONE — cần phân tích lại theo sự kiện"),
+    # TM - #WEEKLY-REVIEW - Weekly review report
+    "WEEKLY_REVIEW": ("info", "📊", "WEEKLY REVIEW", "routine tổng kết tuần"),
 }
+# TM - #WEEKLY-REVIEW - Weekly review report: chi cac loai nay moi gui duoc qua tool send_report
+REPORT_CATEGORIES = ("WEEKLY_REVIEW",)
+
+
+# TM - #WEEKLY-REVIEW - Weekly review report
+def split_report(text: str, limit: int, escape=lambda s: s) -> list[str]:
+    """Tach van ban dai thanh cac doan <= limit ky tu (do sau khi escape), cat theo ranh gioi dong.
+    Dong don qua dai thi cat cung. Khong bao gio tra list rong."""
+    chunks: list[str] = []
+    cur = ""
+    for line in str(text or "").replace("\r\n", "\n").split("\n"):
+        while len(escape(line)) > limit:
+            cut = min(len(line), limit)
+            while cut > 1 and len(escape(line[:cut])) > limit:
+                cut -= max(1, cut // 10)
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:cut])
+            line = line[cut:]
+        trial = f"{cur}\n{line}" if cur else line
+        if cur and len(escape(trial)) > limit:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = trial
+    chunks.append(cur)
+    return [c for c in chunks if c.strip()] or [""]
 # Loai chi dung noi bo: khong co trong ma tran route
 EXTRA = {TEST: ("critical", "🧪", "TEST", "tin thử"), DIGEST: ("low", "🗂", "TÓM TẮT", "tin tổng hợp")}
 # OFF_PLAN: hai loai nay nang len critical
